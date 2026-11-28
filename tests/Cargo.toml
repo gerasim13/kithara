@@ -271,6 +271,7 @@ web-sys = { workspace = true }
 kithara = { workspace = true, features = ["test", "download", "android"] }
 
 [dev-dependencies]
+metabench = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 kithara-render = { workspace = true }

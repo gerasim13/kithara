@@ -284,6 +284,7 @@ repository = "https://github.com/zvuk/kithara"
 homepage = "https://github.com/zvuk/kithara"
 
 [workspace.dependencies]
+metabench = "0.3.0"
 # Backend-bearing crates: default-features disabled at the workspace
 # level so apple / android xcframework builds don't transitively pull
 # symphonia (decode backend) or reqwest (HTTP backend) through the
@@ -714,6 +715,16 @@ codegen-units = 1
 debug = false
 panic = "abort"
 strip = "symbols"
+
+[profile.bench]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = false
+debug-assertions = false
+overflow-checks = false
+strip = "symbols"
+
 
 # Every third-party package builds for speed; the workspace's own crates keep
 # the size setting above. `package."*"` is Cargo's glob for every non-workspace
