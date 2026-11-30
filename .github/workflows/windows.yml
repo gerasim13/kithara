@@ -15,8 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: linux
-            labels: KITHARA_RUNNER_LABELS
           - os: windows
             labels: KITHARA_WINDOWS_RUNNER_LABELS
     runs-on: ${{ fromJSON(vars[matrix.labels]) }}
@@ -28,6 +26,9 @@ jobs:
       PLATFORM: ${{ matrix.os }}
       RUST_BACKTRACE: 1
       CARGO_TERM_COLOR: never
+      RUSTC_WRAPPER: ''
+      CARGO_BUILD_RUSTC_WRAPPER: ''
+      MSYS2_ARG_CONV_EXCL: '*'
     steps:
       - name: Checkout the acceptance revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -52,10 +53,13 @@ jobs:
           rustc --version --verbose
           cargo nextest --version
 
+      - name: Build the test harness without the compiler cache
+        run: cargo build --locked -p xtask --bin xtask --target-dir "$KITHARA_XTASK_TARGET"
+
       - name: Run exact platform selection
         run: |
           set -euo pipefail
-          just test run --net-backend=none --flash=off "--platform=$PLATFORM" "--narrow=package(=kithara-blob)" --profile ci --status-level pass 2>&1 | tee exact.log
+          "$KITHARA_XTASK_TARGET/debug/xtask.exe" test --net-backend=none --flash=off "--platform=$PLATFORM" "--narrow=package(=kithara-blob)" --profile ci --status-level pass 2>&1 | tee exact.log
           grep -E 'Starting 1 test across 1 binary([^[:alpha:]]|$)' exact.log
           grep -F "platform_${PLATFORM}_native_blob_reader_${PLATFORM}" exact.log
           if grep -Eq 'binar(y|ies) skipped|PASS.*portable_blob_reader' exact.log; then
@@ -66,7 +70,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          just test run -p kithara-blob --net-backend=none --flash=off '--narrow=not test(/(^|::)platform_/)' --profile ci --status-level pass 2>&1 | tee portable.log
+          "$KITHARA_XTASK_TARGET/debug/xtask.exe" test -p kithara-blob --net-backend=none --flash=off '--narrow=not test(/(^|::)platform_/)' --profile ci --status-level pass 2>&1 | tee portable.log
           grep -E 'Starting [0-9]+ tests across 2 binaries' portable.log
           grep -E 'PASS .*portable_blob_reader' portable.log
           if grep -Eq 'PASS.*platform_(linux|windows)_' portable.log; then
