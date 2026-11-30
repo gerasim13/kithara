@@ -55,7 +55,7 @@ jobs:
       - name: Run exact platform selection
         run: |
           set -euo pipefail
-          just test run -p kithara-blob --net-backend=none --flash=off "--platform=$PLATFORM" --profile ci --status-level pass 2>&1 | tee exact.log
+          just test run --net-backend=none --flash=off "--platform=$PLATFORM" "--narrow=package(=kithara-blob)" --profile ci --status-level pass 2>&1 | tee exact.log
           grep -E 'Starting 1 test across 1 binary([^[:alpha:]]|$)' exact.log
           grep -F "platform_${PLATFORM}_native_blob_reader_${PLATFORM}" exact.log
           if grep -Eq 'binar(y|ies) skipped|PASS.*portable_blob_reader' exact.log; then
