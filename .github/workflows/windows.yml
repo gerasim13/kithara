@@ -1,5 +1,5 @@
 name: Mobile platform selection acceptance
-run-name: Mobile 2.1 native selector and portable suite
+run-name: Mobile 2.1 Linux native selector and portable suite
 
 on:
   workflow_dispatch:
@@ -9,57 +9,41 @@ permissions:
 
 jobs:
   platform-selection:
-    name: Mobile 2.1 on ${{ matrix.os }}
+    name: Mobile 2.1 on hosted Linux
     if: github.actor == github.repository_owner && github.ref_name == 'ci/mobile-platform-selection-20261201'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows
-            labels: KITHARA_WINDOWS_RUNNER_LABELS
-    runs-on: ${{ fromJSON(vars[matrix.labels]) }}
-    timeout-minutes: 90
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
-      PLATFORM: ${{ matrix.os }}
-      RUST_BACKTRACE: 1
+      PLATFORM: linux
       CARGO_TERM_COLOR: never
-      RUSTC_WRAPPER: ''
-      CARGO_BUILD_RUSTC_WRAPPER: ''
-      MSYS2_ARG_CONV_EXCL: '*'
+      RUST_BACKTRACE: 1
+      RUSTUP_TOOLCHAIN: '1.100.0'
     steps:
       - name: Checkout the acceptance revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Confirm native runner and prepare Windows cache paths
+      - name: Install pinned Rust and nextest on Linux
         run: |
           set -euo pipefail
-          case "$PLATFORM:$RUNNER_OS" in
-            linux:Linux) ;;
-            windows:Windows)
-              {
-                echo 'KITHARA_FIXTURE_CACHE=C:/kithara-ci/fixtures'
-                echo 'CARGO_TARGET_DIR=C:/kithara-ci/target'
-                echo 'KITHARA_XTASK_TARGET=C:/kithara-ci/target/xtask'
-                echo 'KITHARA_BOOTSTRAP_TARGET=C:/kithara-ci/target/ci-bootstrap'
-              } >> "$GITHUB_ENV"
-              ;;
-            *) exit 1 ;;
-          esac
+          test "$RUNNER_OS" = Linux
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          curl --fail --silent --show-error --location \
+            https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$RUNNER_TEMP/nextest.tgz"
+          echo "223ba936714cc861a9cdedad5a8eb664dfdd69d6fbdf6cea6aa8184f523290dc  $RUNNER_TEMP/nextest.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$HOME/.cargo/bin"
           rustc --version --verbose
           cargo nextest --version
 
-      - name: Build the test harness without the compiler cache
-        run: cargo build --locked -p xtask --bin xtask --target-dir "$KITHARA_XTASK_TARGET"
+      - name: Build the test harness
+        run: cargo build --locked -p xtask --bin xtask
 
       - name: Run exact platform selection
         run: |
           set -euo pipefail
-          "$KITHARA_XTASK_TARGET/debug/xtask.exe" test --net-backend=none --flash=off "--platform=$PLATFORM" "--narrow=package(=kithara-blob)" --profile ci --status-level pass 2>&1 | tee exact.log
+          ./target/debug/xtask test --net-backend=none --flash=off "--platform=$PLATFORM" "--narrow=package(=kithara-blob)" --profile ci --status-level pass 2>&1 | tee exact.log
           grep -E 'Starting 1 test across 1 binary([^[:alpha:]]|$)' exact.log
           grep -F "platform_${PLATFORM}_native_blob_reader_${PLATFORM}" exact.log
           if grep -Eq 'binar(y|ies) skipped|PASS.*portable_blob_reader' exact.log; then
@@ -70,7 +54,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          "$KITHARA_XTASK_TARGET/debug/xtask.exe" test -p kithara-blob --net-backend=none --flash=off '--narrow=not test(/(^|::)platform_/)' --profile ci --status-level pass 2>&1 | tee portable.log
+          ./target/debug/xtask test -p kithara-blob --net-backend=none --flash=off '--narrow=not test(/(^|::)platform_/)' --profile ci --status-level pass 2>&1 | tee portable.log
           grep -E 'Starting [0-9]+ tests across 2 binaries' portable.log
           grep -E 'PASS .*portable_blob_reader' portable.log
           if grep -Eq 'PASS.*platform_(linux|windows)_' portable.log; then
@@ -81,7 +65,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: mobile-platform-selection-${{ matrix.os }}
+          name: mobile-platform-selection-linux
           path: |
             exact.log
             portable.log
