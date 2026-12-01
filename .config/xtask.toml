@@ -524,23 +524,17 @@ RUST_LOG = "wgpu_core::instance=debug,kithara_test_utils::load=info"
 [stress.modes.ui-reproduction.raw_path_env]
 KITHARA_UI_SCENARIO_CAPTURE = "ui-differences"
 
-[stress.modes.ui-load-lavapipe]
+[stress.modes.ui-reproduction-lavapipe]
 flash = false
-load = true
-test_threads = "1"
+load = false
 
-[stress.modes.ui-load-lavapipe.set_env]
-KITHARA_FLASH_SYNC_TRACE = "1"
-KITHARA_HANG_PREKILL_SECS = "630"
-NEXTEST_FINAL_STATUS_LEVEL = "fail"
-NEXTEST_SHOW_PROGRESS = "counter"
-NEXTEST_STATUS_LEVEL = "fail"
+[stress.modes.ui-reproduction-lavapipe.set_env]
 RUST_BACKTRACE = "1"
 RUST_LOG = "wgpu_core::instance=debug,kithara_test_utils::load=info"
 VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 
-[stress.modes.ui-load-lavapipe.raw_path_env]
-KITHARA_HANG_DUMP_DIR = "hang"
+[stress.modes.ui-reproduction-lavapipe.raw_path_env]
+KITHARA_UI_SCENARIO_CAPTURE = "ui-differences"
 
 [stress.modes.ui-load-no-msaa]
 flash = false
