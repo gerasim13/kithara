@@ -12,11 +12,15 @@ use iced::{
     Color, Pixels, Size, Vector,
     advanced::{
         Renderer as _,
-        graphics::{geometry::Renderer as _, text::font_system},
+        graphics::{
+            Antialiasing, Shell, color::GAMMA_CORRECTION, geometry::Renderer as _, text::font_system,
+        },
         renderer::Headless,
     },
     widget::canvas::Frame,
 };
+use iced_renderer::fallback::Renderer as FallbackRenderer;
+use iced_wgpu::{Engine, Renderer as WgpuRenderer, wgpu};
 use kithara_test_utils::kithara;
 use num_traits::cast::cast;
 use vello::{
@@ -529,18 +533,14 @@ fn through_iced(list: &DrawList) -> Vec<u8> {
     }
     drop(fonts);
 
-    let mut renderer = block_on(<iced::Renderer as Headless>::new(
-        SANS,
-        Pixels(14.0),
-        Some("wgpu"),
-    ))
-    .expect("iced must give a wgpu renderer without a window");
+    let mut renderer = diagnostic_iced_renderer();
     let mut frame = Frame::new(
         &renderer,
         Size::new(f32::from(consts::SURFACE.0), f32::from(consts::SURFACE.1)),
     );
     replay_ordered(list, &mut frame, skin.text_resources.as_ref());
     let geometry = finish(frame.into_geometry());
+    eprintln!("offscreen geometry: {geometry:?}");
     renderer.with_translation(
         Vector::new(consts::ORIGIN.0, consts::ORIGIN.1),
         |renderer| {
@@ -552,6 +552,42 @@ fn through_iced(list: &DrawList) -> Vec<u8> {
         1.0,
         Color::from_rgb(0.0, 0.0, 0.0),
     )
+}
+
+fn diagnostic_iced_renderer() -> iced::Renderer {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+        flags: wgpu::InstanceFlags::empty(),
+        ..wgpu::InstanceDescriptor::default()
+    });
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+    }))
+    .expect("iced must give a wgpu adapter without a window");
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("iced_wgpu [headless]"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits {
+            max_bind_groups: 2,
+            ..wgpu::Limits::default()
+        },
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        trace: wgpu::Trace::Off,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+    }))
+    .expect("iced must give a wgpu device without a window");
+    let format = if GAMMA_CORRECTION {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let antialiasing = std::env::var_os("KITHARA_DIAG_DISABLE_MSAA")
+        .is_none()
+        .then_some(Antialiasing::MSAAx4);
+    let engine = Engine::new(&adapter, device, queue, format, antialiasing, Shell::headless());
+    FallbackRenderer::Primary(WgpuRenderer::new(engine, SANS, Pixels(14.0)))
 }
 
 /// A wgpu device with no surface, and one scene rasterised through it.

@@ -542,6 +542,24 @@ VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
 [stress.modes.ui-load-lavapipe.raw_path_env]
 KITHARA_HANG_DUMP_DIR = "hang"
 
+[stress.modes.ui-load-no-msaa]
+flash = false
+load = true
+test_threads = "1"
+
+[stress.modes.ui-load-no-msaa.set_env]
+KITHARA_DIAG_DISABLE_MSAA = "1"
+KITHARA_FLASH_SYNC_TRACE = "1"
+KITHARA_HANG_PREKILL_SECS = "630"
+NEXTEST_FINAL_STATUS_LEVEL = "fail"
+NEXTEST_SHOW_PROGRESS = "counter"
+NEXTEST_STATUS_LEVEL = "fail"
+RUST_BACKTRACE = "1"
+RUST_LOG = "wgpu_core::instance=debug,kithara_test_utils::load=info"
+
+[stress.modes.ui-load-no-msaa.raw_path_env]
+KITHARA_HANG_DUMP_DIR = "hang"
+
 # The real-time contract, measured the same way. They belong in the run
 # because the violation is intermittent: one was seen firing on a single attempt
 # out of two, which a gate that runs each lane once reports as green half the
