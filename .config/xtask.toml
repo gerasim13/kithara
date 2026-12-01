@@ -556,7 +556,7 @@ load = false
 LD_LIBRARY_PATH = "/tmp/kithara-ui-radv25/usr/lib/x86_64-linux-gnu"
 RUST_BACKTRACE = "1"
 RUST_LOG = "wgpu_core::instance=debug,kithara_test_utils::load=info"
-VK_DRIVER_FILES = "/tmp/kithara-ui-radv25/radeon.json"
+VK_DRIVER_FILES = "/tmp/kithara-ui-radv25/usr/share/vulkan/icd.d/radeon_icd.json"
 
 [stress.modes.ui-reproduction-radv25.raw_path_env]
 KITHARA_UI_SCENARIO_CAPTURE = "ui-differences"

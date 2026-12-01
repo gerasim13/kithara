@@ -225,12 +225,14 @@ jobs:
           PACKAGES
           libraries="$candidate/usr/lib/x86_64-linux-gnu"
           driver="$libraries/libvulkan_radeon.so"
-          jq --arg driver "$driver" '.ICD.library_path = $driver' \
-            "$candidate/usr/share/vulkan/icd.d/radeon_icd.json" > "$candidate/radeon.json"
+          test -r "$candidate/usr/share/vulkan/icd.d/radeon_icd.json"
           links="$(LD_LIBRARY_PATH="$libraries" ldd "$driver")"
+          printf '%s\n' "$links" >> "$receipt"
           if [[ "$links" == *'not found'* ]]; then printf '%s\n' "$links" >&2; exit 1; fi
           for library in libdrm.so.2 libdrm_amdgpu.so.1; do
-            grep -F "$library => $libraries/$library" <<< "$links" >> "$receipt"
+            if grep -Fq "$library =>" <<< "$links"; then
+              grep -Fq "$library => $libraries/$library" <<< "$links"
+            fi
           done
 
       - name: Execute the stress run
