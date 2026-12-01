@@ -8,7 +8,7 @@ use std::{
 };
 
 use kithara_test_utils::{
-    kithara,
+    hang, kithara,
     kithara_platform::time::Duration,
     memory::{self, Counting},
 };
@@ -313,12 +313,10 @@ fn spawn_excluded_hides_thread_startup_and_teardown_from_measurement() {
 
 #[kithara::test(native, serial)]
 fn watchdog_budget_is_prepared_before_checked_work() {
-    let (timeout, heap) = memory::measure(|| {
-        black_box(kithara_test_utils::hang::default_timeout())
-    });
+    let (timeout, heap) = memory::measure(|| black_box(hang::default_timeout()));
     assert!(timeout > Duration::ZERO);
-    assert_eq!(heap.held, 0, "watchdog configuration must be prepared by the test prelude");
-    assert_eq!(heap.peak, 0, "a checked watchdog read must not allocate temporary storage");
+    assert_eq!(heap.held, 0, "watchdog read must retain no heap");
+    assert_eq!(heap.peak, 0, "watchdog read must not allocate temporary storage");
     let (control, allocated) = memory::measure(|| black_box(vec![0_u8; 64]));
     assert!(allocated.held >= 64 && allocated.peak >= 64);
     drop(control);
