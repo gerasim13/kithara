@@ -486,7 +486,12 @@ fn iced_linear_gradients_preserve_stop_intervals_and_premultiplied_alpha(
             stops: Stops::new(&stops).unwrap(),
         },
     );
-    let rgba = through_iced(&list.finish());
+    let list = if std::env::var_os("KITHARA_DIAG_REFERENCE_MESH").is_some() {
+        reference_gradient_samples(expected)
+    } else {
+        list.finish()
+    };
+    let rgba = through_iced(&list);
     for (fraction, expected) in [0.125, 0.375, 0.625, 0.875].into_iter().zip(expected) {
         let x = pixel_index(consts::ORIGIN.0 + consts::OUTER.x + consts::OUTER.w * fraction);
         let y = pixel_index(consts::ORIGIN.1 + consts::OUTER.y + consts::OUTER.h / 2.0);
@@ -499,6 +504,28 @@ fn iced_linear_gradients_preserve_stop_intervals_and_premultiplied_alpha(
             );
         }
     }
+}
+
+fn reference_gradient_samples(expected: [[u8; 3]; 4]) -> DrawList {
+    let mut list = DrawListBuilder::default();
+    let width = consts::OUTER.w / 4.0;
+    for (column, [r, g, b]) in [0.0, 1.0, 2.0, 3.0].into_iter().zip(expected) {
+        let rect = Rect {
+            x: consts::OUTER.x + column * width,
+            w: width,
+            ..consts::OUTER
+        };
+        list.fill_path(
+            Path::new(FillRule::NonZero, square(rect)),
+            Rgba {
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
+                a: 1.0,
+            },
+        );
+    }
+    list.finish()
 }
 
 #[kithara::test]
