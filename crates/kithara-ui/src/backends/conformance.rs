@@ -516,7 +516,7 @@ fn reference_gradient_samples(expected: [[u8; 3]; 4]) -> DrawList {
             ..consts::OUTER
         };
         list.fill_path(
-            Path::new(FillRule::NonZero, square(rect)),
+            Path::new(FillRule::NonZero, square(rect).to_vec()),
             Rgba {
                 r: f32::from(r) / 255.0,
                 g: f32::from(g) / 255.0,
