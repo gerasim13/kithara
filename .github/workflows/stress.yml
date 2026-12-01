@@ -201,6 +201,38 @@ jobs:
             ls -l /dev/dri/ || true
           } > "$raw/gpu-host-$SHARD_INDEX.txt"
 
+      - name: Stage the Radeon userspace candidate
+        if: ${{ contains(format(' {0} ', inputs.mode), ' ui-reproduction-radv25 ') }}
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          candidate=/tmp/kithara-ui-radv25
+          receipt="$RUNNER_TEMP/kithara-stress/raw/radv25-$SHARD_INDEX.txt"
+          mkdir -m 700 "$candidate"
+          while read -r sha package; do
+            file="$candidate/${package##*/}"
+            curl --fail --silent --show-error --location --proto '=https' \
+              "https://deb.debian.org/debian/$package" --output "$file"
+            printf '%s  %s\n' "$sha" "$file" | sha256sum --check
+            dpkg-deb --extract "$file" "$candidate"
+            dpkg-deb --field "$file" Package Version Architecture
+          done > "$receipt" <<'PACKAGES'
+          3899f1800424c60a05df5d6913076a526ca8fdbabec43672cd397563d1ca3263 pool/main/m/mesa/mesa-vulkan-drivers_25.0.7-2~bpo12+1_amd64.deb
+          334e2ae389af0e9cb607c2ccfbbf7ae9feb34131ff998550baeffeeae6cda296 pool/main/libd/libdrm/libdrm-amdgpu1_2.4.123-1~bpo12+1_amd64.deb
+          9cc2f341964286295124a32d3625edb76730500625e54a1e682761f883064d7b pool/main/libd/libdrm/libdrm2_2.4.123-1~bpo12+1_amd64.deb
+          5f37e8608d172fe6881d8ab149fe325af122a83ab8b13a5cd8d02022a9397ffc pool/main/libd/libdrm/libdrm-common_2.4.123-1~bpo12+1_all.deb
+          PACKAGES
+          libraries="$candidate/usr/lib/x86_64-linux-gnu"
+          driver="$libraries/libvulkan_radeon.so"
+          jq --arg driver "$driver" '.ICD.library_path = $driver' \
+            "$candidate/usr/share/vulkan/icd.d/radeon_icd.json" > "$candidate/radeon.json"
+          links="$(LD_LIBRARY_PATH="$libraries" ldd "$driver")"
+          if [[ "$links" == *'not found'* ]]; then printf '%s\n' "$links" >&2; exit 1; fi
+          for library in libdrm.so.2 libdrm_amdgpu.so.1; do
+            grep -F "$library => $libraries/$library" <<< "$links" >> "$receipt"
+          done
+
       - name: Execute the stress run
         working-directory: .
         env:
