@@ -12,3 +12,8 @@ pub use real::*;
 mod noop;
 #[cfg(any(not(feature = "hang"), miri))]
 pub use noop::*;
+
+#[cfg(all(not(target_arch = "wasm32"), not(rtsan)))]
+mod prelude;
+#[cfg(all(not(target_arch = "wasm32"), not(rtsan)))]
+pub(crate) use prelude::prepare_test;
