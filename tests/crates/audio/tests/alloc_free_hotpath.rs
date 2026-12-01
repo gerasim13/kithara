@@ -25,7 +25,33 @@ use tracing::{
 
 #[cfg(debug_assertions)]
 #[global_allocator]
-static A: AllocDisabler = AllocDisabler;
+static A: TracedAllocDisabler = TracedAllocDisabler;
+
+struct TracedAllocDisabler;
+
+thread_local! {
+    static IN_ALLOC_TRACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe impl std::alloc::GlobalAlloc for TracedAllocDisabler {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if layout.size() == 52 {
+            IN_ALLOC_TRACE.with(|active| {
+                if !active.replace(true) {
+                    permit_alloc(|| {
+                        eprintln!("ALLOC_TRACE52\n{}", std::backtrace::Backtrace::force_capture());
+                    });
+                    active.set(false);
+                }
+            });
+        }
+        unsafe { std::alloc::GlobalAlloc::alloc(&AllocDisabler, layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::GlobalAlloc::dealloc(&AllocDisabler, ptr, layout) }
+    }
+}
 
 fn make_pools() -> Pools {
     eager_pools(0, 0)
