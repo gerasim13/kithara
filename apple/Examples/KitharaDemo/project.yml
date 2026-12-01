@@ -45,6 +45,8 @@ targets:
     dependencies:
       - package: Kithara
         product: Kithara
+      - package: Kithara
+        product: KitharaRx
     info:
       path: Sources/Info.plist
       properties:
@@ -89,6 +91,8 @@ targets:
     dependencies:
       - package: Kithara
         product: Kithara
+      - package: Kithara
+        product: KitharaRx
     info:
       path: Sources/Info.plist
       properties:
