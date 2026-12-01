@@ -3,11 +3,7 @@ name: Stress
 # GitHub owns authorization, immutable checkout identity, artifact transport,
 # and the trusted reporting boundary. The Rust side owns portable work.
 #
-# The stress run goes to a runner of its own, labelled `kithara-stress` instead
-# of the fleet's `kithara` rather than in addition to it: GitHub places a job
-# on any runner whose labels cover the request, so a runner carrying both
-# would also take ordinary lanes, and a run measuring flakes would be
-# back to sharing the machine with whatever else was queued.
+# This diagnostic ref uses the same runner pool as the failing UI job.
 on:
   workflow_call:
     inputs:
@@ -93,11 +89,14 @@ jobs:
           ACTOR: ${{ github.actor }}
           COUNT: ${{ inputs.count || vars.KITHARA_STRESS_COUNT }}
           ENABLED: ${{ vars.KITHARA_STRESS_ENABLED }}
+          EVENT: ${{ github.event_name }}
           IS_FORK: ${{ github.event.repository.fork }}
+          LANE: ${{ inputs.lane }}
           MAX_COUNT: ${{ vars.KITHARA_STRESS_MAX_COUNT }}
           OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
           REVISION: ${{ inputs.revision || github.sha }}
-          RUNNER_LABELS: ${{ vars.KITHARA_STRESS_RUNNER_LABELS }}
+          RUNNER_LABELS: ${{ vars.KITHARA_GPU_RUNNER_LABELS }}
           SHARDS: ${{ vars.KITHARA_STRESS_SHARDS }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         shell: bash
@@ -107,6 +106,10 @@ jobs:
           [[ "$IS_FORK" == true ]] || { echo "stress runs require a fork"; exit 1; }
           [[ "$ACTOR" == "$OWNER" ]] || { echo "only the fork owner may start stress"; exit 1; }
           [[ "$TRIGGERING_ACTOR" == "$OWNER" ]] || { echo "only the fork owner may re-run stress"; exit 1; }
+          [[ "$EVENT" == workflow_dispatch && "$REF" == refs/heads/diag/ui-offscreen-pixel-flake && "$LANE" == ui ]] || {
+            echo "the GPU diagnostic requires a manual UI dispatch on the diagnostic ref"
+            exit 1
+          }
           [[ "$REVISION" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "revision must be a full SHA"; exit 1; }
           if [[ -n "$COUNT" ]]; then
             [[ "$COUNT" =~ ^[1-9][0-9]*$ ]] || { echo "invalid count"; exit 1; }
@@ -121,9 +124,9 @@ jobs:
             type == "array"
             and length > 0
             and all(.[]; type == "string" and length > 0)
-            and (["self-hosted", "linux", "x64", "kithara-stress"] - . | length == 0)
+            and (["self-hosted", "linux", "x64", "gpu"] - . | length == 0)
           ' <<< "$RUNNER_LABELS" >/dev/null || {
-            echo "runner labels must include self-hosted, linux, x64, and kithara-stress"
+            echo "runner labels must include self-hosted, linux, x64, and gpu"
             exit 1
           }
           if [[ -n "$SHARDS" ]]; then
@@ -149,12 +152,8 @@ jobs:
       ${{ github.event.repository.fork == true &&
           github.actor == github.repository_owner &&
           github.triggering_actor == github.repository_owner &&
-          vars.KITHARA_STRESS_ENABLED == 'true' &&
-          contains(fromJSON(vars.KITHARA_STRESS_RUNNER_LABELS), 'self-hosted') &&
-          contains(fromJSON(vars.KITHARA_STRESS_RUNNER_LABELS), 'linux') &&
-          contains(fromJSON(vars.KITHARA_STRESS_RUNNER_LABELS), 'x64') &&
-          contains(fromJSON(vars.KITHARA_STRESS_RUNNER_LABELS), 'kithara-stress') }}
-    runs-on: ${{ fromJSON(vars.KITHARA_STRESS_RUNNER_LABELS) }}
+          vars.KITHARA_STRESS_ENABLED == 'true' }}
+    runs-on: ${{ fromJSON(vars.KITHARA_GPU_RUNNER_LABELS) }}
     timeout-minutes: 1380
     strategy:
       fail-fast: false
@@ -183,6 +182,24 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/kithara-stress"
           mv "$GITHUB_WORKSPACE/subject" "$RUNNER_TEMP/kithara-stress/subject"
+
+      - name: Record GPU host configuration
+        env:
+          RUNNER_IDENTITY: ${{ runner.name }}
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          raw="$RUNNER_TEMP/kithara-stress/raw"
+          mkdir -p "$raw"
+          {
+            printf 'runner=%s\n' "$RUNNER_IDENTITY"
+            uname -sr
+            sed -n '/^PRETTY_NAME=/p' /etc/os-release
+            dpkg-query -W mesa-vulkan-drivers libvulkan1 || true
+            for icd in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json; do
+              if [[ -f "$icd" ]]; then printf '%s\n' "$icd"; fi
+            done
+            ls -l /dev/dri/ || true
+          } > "$raw/gpu-host-$SHARD_INDEX.txt"
 
       - name: Execute the stress run
         working-directory: .

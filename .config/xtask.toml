@@ -332,18 +332,18 @@ lanes = [
   "net-host",
   "engine-broadcast",
   "integration-regressions",
+  "ui",
 ]
 
 [stress.not_stressed]
 loom = "a loom model explores every interleaving in one run; a repeat replays the same search"
-ui = "its suites draw through a GPU adapter and the host's fonts, which a stress host does not promise"
 ui-perf = "frame-time measurements run one test at a time; under the campaign's thread count they measure contention"
 network = "it reaches the public CDN with credentials only some runners hold; a repeat measures the network"
 network-manual = "it reaches hosts only the corporate network resolves, and no runner can"
 doc = "doc-tests run under `cargo test`, which leaves no per-test verdict a campaign can count"
 ui-doc = "doc-tests run under `cargo test`, which leaves no per-test verdict a campaign can count"
 selenium-firefox = "it drives a real browser under `cargo test`, which leaves no per-test verdict a campaign can count"
-apple = "a review selection of the workspace, tooling and ui lanes' packages in one Apple build; the month repeats each of those lanes it can, and `ui` is exempt above"
+apple = "a review selection of the workspace, tooling and ui lanes' packages in one Apple build; the month repeats those lanes individually"
 
 [stress.artifacts]
 attempts = "attempts.json"
@@ -508,6 +508,7 @@ NEXTEST_FINAL_STATUS_LEVEL = "fail"
 NEXTEST_SHOW_PROGRESS = "counter"
 NEXTEST_STATUS_LEVEL = "fail"
 RUST_BACKTRACE = "1"
+RUST_LOG = "wgpu_core::instance=debug,kithara_test_utils::load=info"
 
 [stress.modes.reproduction-load-flash-off.raw_path_env]
 KITHARA_HANG_DUMP_DIR = "hang"
