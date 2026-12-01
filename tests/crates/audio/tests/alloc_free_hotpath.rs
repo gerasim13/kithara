@@ -33,6 +33,13 @@ fn make_pools() -> Pools {
 
 // The flight recorder every test carries keeps each probe event in a heap line.
 fn detach_recorder() -> DefaultGuard {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        permit_alloc(|| {
+            eprintln!("GUARDED_PANIC {info}\n{}", std::backtrace::Backtrace::force_capture());
+            previous(info);
+        });
+    }));
     dispatcher::set_default(&Dispatch::new(NoSubscriber::default()))
 }
 
