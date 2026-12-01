@@ -22,6 +22,7 @@ pub fn setup_tracing_with_filter(_directives: &str) {
 pub fn setup_tracing_with_filter(directives: &str) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::hang::install_panic_dump();
+    let _ = crate::hang::default_timeout();
     let env = std::env::var(EnvFilter::DEFAULT_ENV).ok();
     init_tracing(EnvFilter::new(merged_directives(
         env.as_deref(),
