@@ -13,7 +13,7 @@ pub type RingProd<B> = <Ring<B> as Split>::Prod;
 /// Consumer half of a [`Ring`].
 pub type RingCons<B> = <Ring<B> as Split>::Cons;
 
-/// Producer and consumer halves returned by [`split`].
+/// Producer and consumer halves returned by [`split_owner`].
 pub type RingHalves<B> = (RingProd<B>, RingCons<B>);
 
 /// Split `owner` into the halves of a ring that uses its slice as slots.
@@ -23,7 +23,7 @@ pub type RingHalves<B> = (RingProd<B>, RingCons<B>);
 /// # Errors
 ///
 /// Returns the unchanged owner when its slice is empty.
-pub fn split<B, T>(owner: B) -> Result<RingHalves<B>, B>
+pub fn split_owner<B, T>(owner: B) -> Result<RingHalves<B>, B>
 where
     B: DerefMut<Target = [T]>,
     T: Copy,
@@ -49,7 +49,7 @@ mod tests {
     use kithara_test_utils::kithara;
     use ringbuf::traits::{Consumer, Observer, Producer};
 
-    use super::split;
+    use super::split_owner as split;
 
     struct Owned {
         drops: Arc<AtomicUsize>,

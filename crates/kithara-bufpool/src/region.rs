@@ -103,7 +103,7 @@ impl<S> PoolRegion<S> {
         K::Buffer: DerefMut<Target = [K::Item]>,
         K::Item: Copy,
     {
-        kithara_ring::split(self.get_with_len::<K>(capacity)?).map_err(|_| PoolError::EmptyRing)
+        kithara_ring::split_owner(self.get_with_len::<K>(capacity)?).map_err(|_| PoolError::EmptyRing)
     }
 
     /// Snapshot reuse counters for the pool registered for `K`.
