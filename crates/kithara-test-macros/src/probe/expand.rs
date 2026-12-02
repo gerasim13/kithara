@@ -271,10 +271,10 @@ fn build_emit_entry_event(
         #[cfg(feature = "usdt")]
         {
             ::kithara_test_utils::tracing::event!(
+                name: #fn_name_str,
                 target: #target,
                 ::kithara_test_utils::tracing::Level::TRACE,
-                probe = #fn_name_str,
-                #(#tracing_fields),*
+                { #(#tracing_fields),* }
             );
         }
     }

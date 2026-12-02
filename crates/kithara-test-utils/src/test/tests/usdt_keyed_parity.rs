@@ -3,8 +3,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tracing_subscriber::layer::SubscriberExt;
 
 use super::{
-    MAX_EVENTS, ProbeEvent, SCOPE, STATE, count, events, events_of, last, layer, lock, recorded,
-    scope,
+    MAX_EVENTS, ProbeEvent, SCOPE, count, events, events_of, last, layer, lock, recorded, scope,
+    test_support::{
+        catalog_len, overflowed_summary, recorded_probe_count, set_probe_fired_for_test,
+    },
 };
 
 #[derive(Default)]
@@ -142,13 +144,9 @@ fn assert_recording(reference: &LinearRecording) {
             &[*expected],
         );
     }
-    let state = lock(&STATE);
-    assert_eq!(state.probes.len(), reference.probes.len());
+    assert_eq!(recorded_probe_count(), reference.probes.len());
     assert_eq!(
-        state
-            .overflowed()
-            .map(|tally| (tally.latest.probe, tally.fired))
-            .collect::<Vec<_>>(),
+        overflowed_summary(),
         reference
             .probes
             .iter()
@@ -189,11 +187,11 @@ fn keyed_high_fanout_recording_matches_the_linear_reference() {
         for name in &names {
             assert_events(&events_of(name), &reference.history_of(name));
         }
-        let names_before = lock(&STATE).names.len();
+        let names_before = catalog_len();
         assert_eq!(count("unknown-\u{e9}"), 0);
         assert!(last("unknown-\u{e9}").is_none());
         assert!(events_of("unknown-\u{e9}").is_empty());
-        assert_eq!(lock(&STATE).names.len(), names_before);
+        assert_eq!(catalog_len(), names_before);
         let first = last(&names[0]).expect("an interned name").probe.as_ptr();
         drop(trace);
         let serial = lock(&SCOPE);
@@ -220,11 +218,7 @@ fn keyed_cap_transitions_and_diagnostics_match_the_linear_reference() {
             emit(&mut reference, probe, index as u64);
         }
         for (probe, fired) in [("z-first", MAX_EVENTS), ("a-second", MAX_EVENTS - 1)] {
-            lock(&STATE)
-                .probes
-                .get_mut(probe)
-                .expect("a known probe")
-                .fired = fired;
+            set_probe_fired_for_test(probe, fired);
             reference
                 .probes
                 .iter_mut()
@@ -272,11 +266,7 @@ fn keyed_counter_arithmetic_matches_the_linear_reference() {
         let _trace = scope();
         let mut reference = LinearRecording::default();
         emit(&mut reference, "counter", 1);
-        lock(&STATE)
-            .probes
-            .get_mut("counter")
-            .expect("a known probe")
-            .fired = usize::MAX;
+        set_probe_fired_for_test("counter", usize::MAX);
         reference.probes[0].1 = usize::MAX;
         let actual = catch_unwind(|| fire("counter", 2));
         let event = last("counter").expect("latest is updated before arithmetic");

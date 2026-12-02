@@ -1,10 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    mem::size_of_val,
-    ptr,
+    cell::RefCell,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
     sync::{
         Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence},
     },
     thread::{self, ThreadId},
 };
@@ -14,7 +14,7 @@ use kithara_platform::{
     time::{WallInstant, timeout},
 };
 use tracing::{
-    Event, Subscriber,
+    Event, Metadata, Subscriber,
     field::{Field, Visit},
 };
 use tracing_subscriber::{
@@ -27,6 +27,13 @@ mod consts {
     /// Payload fields one probe firing can carry: the USDT provider's six `u64`
     /// arguments minus the operation id.
     pub(super) const MAX_FIELDS: usize = 5;
+    pub(super) const CHUNK_LEN: usize = 1024;
+    pub(super) const CALLSITE_CACHE_LEN: usize = 64;
+    pub(super) const BATCH_SIZE: usize = 64;
+    pub(super) const GATE_HEADROOM: usize = 16_384;
+    pub(super) const MODE_FAST: u8 = 0;
+    pub(super) const MODE_CAP_GATE: u8 = 1;
+    pub(super) const MODE_CLOSED: u8 = 2;
 }
 
 /// Firings of one probe a scope's history holds. Past it that probe stops
@@ -69,101 +76,417 @@ impl ProbeEvent {
     }
 }
 
-struct State {
-    recorded: Option<Arc<Notify>>,
-    /// [`Scope::wait_for`] calls parked on `recorded`. A firing signals only
-    /// while one waits: under the virtual clock every signal takes the
-    /// scheduler lock, and the hot probes fire once per scheduler pass.
-    waiting: usize,
-    events: Vec<ProbeEvent>,
-    /// Probe names seen by this process. Bounded by the probe call sites, and
-    /// kept across scopes so each name is interned once.
-    names: BTreeSet<&'static str>,
-    probes: BTreeMap<&'static str, ProbeTally>,
+#[derive(Clone, Copy)]
+struct RecordedEvent {
+    seq: u64,
+    event: ProbeEvent,
 }
 
-/// What the live scope saw of one probe: its latest firing and how many times
-/// it fired, including the firings past [`MAX_EVENTS`] the history dropped.
-struct ProbeTally {
-    latest: ProbeEvent,
+#[derive(Default)]
+struct ChunkedEvents {
+    chunks: Vec<Vec<RecordedEvent>>,
+    tail: Vec<RecordedEvent>,
+}
+
+impl ChunkedEvents {
+    fn push(&mut self, item: RecordedEvent) {
+        if self.tail.len() == consts::CHUNK_LEN {
+            let full = std::mem::replace(&mut self.tail, Vec::with_capacity(consts::CHUNK_LEN));
+            self.chunks.push(full);
+        }
+        self.tail.push(item);
+    }
+
+    fn clear_and_free(&mut self) {
+        self.chunks = Vec::new();
+        self.tail = Vec::new();
+    }
+
+    fn iter_matching<'a>(&'a self, probe_filter: Option<&'a str>) -> ChunkIter<'a> {
+        ChunkIter {
+            chunks: &self.chunks,
+            tail: &self.tail,
+            chunk_idx: 0,
+            elem_idx: 0,
+            probe_filter,
+        }
+    }
+}
+
+struct ChunkIter<'a> {
+    chunks: &'a [Vec<RecordedEvent>],
+    tail: &'a [RecordedEvent],
+    chunk_idx: usize,
+    elem_idx: usize,
+    probe_filter: Option<&'a str>,
+}
+
+impl<'a> Iterator for ChunkIter<'a> {
+    type Item = &'a RecordedEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let slice = if self.chunk_idx < self.chunks.len() {
+                self.chunks[self.chunk_idx].as_slice()
+            } else if self.chunk_idx == self.chunks.len() {
+                self.tail
+            } else {
+                return None;
+            };
+            if self.elem_idx >= slice.len() {
+                self.chunk_idx += 1;
+                self.elem_idx = 0;
+                continue;
+            }
+            let item = &slice[self.elem_idx];
+            self.elem_idx += 1;
+            if self
+                .probe_filter
+                .is_none_or(|probe| item.event.probe == probe)
+            {
+                return Some(item);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LocalTally {
+    present: bool,
+    latest: Option<ProbeEvent>,
+    last_seq: u64,
+    first_seq: u64,
     fired: usize,
-    first_seen: usize,
+    batch: usize,
 }
 
-impl ProbeTally {
-    fn overflowed(&self) -> bool {
-        self.fired > MAX_EVENTS
-    }
-}
+impl LocalTally {
+    const EMPTY: Self = Self {
+        present: false,
+        latest: None,
+        last_seq: 0,
+        first_seq: 0,
+        fired: 0,
+        batch: 0,
+    };
 
-impl State {
-    fn history(&self) -> &[ProbeEvent] {
-        let overflowed = self
-            .overflowed()
-            .map(|tally| format!("{} x{}", tally.latest.probe, tally.fired))
-            .collect::<Vec<_>>();
-        assert!(
-            overflowed.is_empty(),
-            "usdt scope history overflowed {MAX_EVENTS} firings of {}; \
-             read the probes under test with `events_of`",
-            overflowed.join(", ")
-        );
-        &self.events
-    }
-
-    fn history_of(&self, probe: &str) -> Vec<ProbeEvent> {
-        if let Some(tally) = self.tally(probe) {
-            assert!(
-                !tally.overflowed(),
-                "usdt scope history overflowed {MAX_EVENTS} firings of {probe} \
-                 ({} fired); scope the observation to the operation under test",
-                tally.fired
-            );
+    fn observe(&mut self, seq: u64, event: ProbeEvent) {
+        if !self.present {
+            self.present = true;
+            self.first_seq = seq;
+            self.last_seq = seq;
+            self.latest = Some(event);
+            return;
         }
-        self.events
+        if seq < self.first_seq {
+            self.first_seq = seq;
+        }
+        if self.latest.is_none() || seq >= self.last_seq {
+            self.last_seq = seq;
+            self.latest = Some(event);
+        }
+    }
+}
+
+#[derive(Default)]
+struct LaneData {
+    epoch: u64,
+    events: ChunkedEvents,
+    tallies: Vec<LocalTally>,
+}
+
+impl LaneData {
+    fn reset(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.events.clear_and_free();
+        self.tallies = Vec::new();
+    }
+
+    fn reset_if_needed(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.reset(epoch);
+        }
+    }
+
+    fn tally_mut(&mut self, probe_id: usize) -> &mut LocalTally {
+        if probe_id >= self.tallies.len() {
+            self.tallies.resize(probe_id + 1, LocalTally::EMPTY);
+        }
+        &mut self.tallies[probe_id]
+    }
+}
+
+struct ThreadLane {
+    data: Mutex<LaneData>,
+}
+
+impl ThreadLane {
+    fn new() -> Self {
+        Self {
+            data: Mutex::new(LaneData::default()),
+        }
+    }
+}
+
+struct CapState {
+    epoch: u64,
+    exact_fired: usize,
+}
+
+struct ProbeSlot {
+    name: &'static str,
+    mode: AtomicU8,
+    approx_fired: AtomicUsize,
+    cap: Mutex<CapState>,
+}
+
+impl ProbeSlot {
+    fn new(name: &'static str) -> &'static Self {
+        Box::leak(Box::new(Self {
+            name,
+            mode: AtomicU8::new(consts::MODE_FAST),
+            approx_fired: AtomicUsize::new(0),
+            cap: Mutex::new(CapState {
+                epoch: 0,
+                exact_fired: 0,
+            }),
+        }))
+    }
+
+    fn reset(&self, epoch: u64) {
+        let mut cap = lock(&self.cap);
+        cap.epoch = epoch;
+        cap.exact_fired = 0;
+        drop(cap);
+        self.approx_fired.store(0, Ordering::Relaxed);
+        self.mode.store(consts::MODE_FAST, Ordering::Relaxed);
+    }
+
+    fn enter_cap_gate(&self, epoch: u64, probe_id: usize) {
+        let mut cap = lock(&self.cap);
+        if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch
+            || self.mode.load(Ordering::Acquire) != consts::MODE_FAST
+        {
+            return;
+        }
+        // Publish CapGate before touching live lanes so lock handoff drains
+        // any concurrent fast-path writer before exact_fired is computed.
+        self.mode.store(consts::MODE_CAP_GATE, Ordering::Release);
+        let reg = lock(&REGISTRY);
+        let mut total = reg
+            .archived_tallies
+            .get(probe_id)
+            .filter(|tally| tally.present)
+            .map_or(0, |tally| tally.fired);
+        for lane in &reg.live {
+            let data = lock(&lane.data);
+            if data.epoch == epoch
+                && let Some(tally) = data.tallies.get(probe_id)
+                && tally.present
+            {
+                total = total.saturating_add(tally.fired);
+            }
+        }
+        drop(reg);
+        cap.epoch = epoch;
+        cap.exact_fired = total;
+        drop(cap);
+        if total >= MAX_EVENTS {
+            self.mode.store(consts::MODE_CLOSED, Ordering::Release);
+        }
+    }
+}
+
+struct Catalog {
+    slots: Vec<&'static ProbeSlot>,
+    by_name: BTreeMap<&'static str, usize>,
+}
+
+impl Catalog {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            by_name: BTreeMap::new(),
+        }
+    }
+
+    fn register_static(&mut self, name: &'static str) -> (usize, &'static ProbeSlot) {
+        if let Some(&id) = self.by_name.get(name) {
+            return (id, self.slots[id]);
+        }
+        let id = self.slots.len();
+        let slot = ProbeSlot::new(name);
+        self.slots.push(slot);
+        self.by_name.insert(name, id);
+        (id, slot)
+    }
+
+    fn intern(&mut self, name: &str) -> (usize, &'static ProbeSlot) {
+        if let Some(&id) = self.by_name.get(name) {
+            return (id, self.slots[id]);
+        }
+        let leaked: &'static str = Box::leak(name.into());
+        self.register_static(leaked)
+    }
+
+    fn lookup(&self, name: &str) -> Option<(usize, &'static ProbeSlot)> {
+        self.by_name.get(name).map(|&id| (id, self.slots[id]))
+    }
+
+    fn reset_slots(&self, epoch: u64) {
+        for slot in &self.slots {
+            slot.reset(epoch);
+        }
+    }
+}
+
+struct LaneRegistry {
+    live: Vec<Arc<ThreadLane>>,
+    archived_streams: Vec<ChunkedEvents>,
+    archived_tallies: Vec<LocalTally>,
+}
+
+impl LaneRegistry {
+    const fn new() -> Self {
+        Self {
+            live: Vec::new(),
+            archived_streams: Vec::new(),
+            archived_tallies: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        self.archived_streams = Vec::new();
+        self.archived_tallies = Vec::new();
+        for lane in &self.live {
+            lock(&lane.data).reset(epoch);
+        }
+    }
+
+    fn archive_tally(&mut self, probe_id: usize, tally: &LocalTally) {
+        if probe_id >= self.archived_tallies.len() {
+            self.archived_tallies
+                .resize(probe_id + 1, LocalTally::EMPTY);
+        }
+        let acc = &mut self.archived_tallies[probe_id];
+        if let Some(event) = tally.latest {
+            acc.observe(tally.last_seq, event);
+        }
+        if tally.present {
+            if !acc.present {
+                acc.present = true;
+                acc.first_seq = tally.first_seq;
+            } else if tally.first_seq < acc.first_seq {
+                acc.first_seq = tally.first_seq;
+            }
+            acc.fired = acc.fired.saturating_add(tally.fired);
+        }
+    }
+
+    fn archive_lane(&mut self, lane: &Arc<ThreadLane>) {
+        self.live.retain(|entry| !Arc::ptr_eq(entry, lane));
+        let mut data = lock(&lane.data);
+        let active = ACTIVE_EPOCH.load(Ordering::Acquire);
+        if active != 0 && data.epoch == active {
+            let events = std::mem::take(&mut data.events);
+            if !events.chunks.is_empty() || !events.tail.is_empty() {
+                self.archived_streams.push(events);
+            }
+            let tallies = std::mem::take(&mut data.tallies);
+            for (probe_id, tally) in tallies.iter().enumerate() {
+                if tally.present {
+                    self.archive_tally(probe_id, tally);
+                }
+            }
+        }
+        data.reset(0);
+    }
+}
+
+struct TlsLane {
+    thread_id: ThreadId,
+    lane: Arc<ThreadLane>,
+    registered: bool,
+    callsites: [Option<(usize, usize, &'static ProbeSlot)>; consts::CALLSITE_CACHE_LEN],
+    extra_callsites: Vec<(usize, usize, &'static ProbeSlot)>,
+    dyn_names: Vec<(&'static str, usize, &'static ProbeSlot)>,
+}
+
+impl TlsLane {
+    fn new() -> Self {
+        Self {
+            thread_id: thread::current().id(),
+            lane: Arc::new(ThreadLane::new()),
+            registered: false,
+            callsites: [None; consts::CALLSITE_CACHE_LEN],
+            extra_callsites: Vec::new(),
+            dyn_names: Vec::new(),
+        }
+    }
+
+    fn ensure_registered(&mut self) -> Arc<ThreadLane> {
+        if !self.registered {
+            lock(&REGISTRY).live.push(Arc::clone(&self.lane));
+            self.registered = true;
+        }
+        Arc::clone(&self.lane)
+    }
+
+    fn resolve_static(&mut self, addr: usize, name: &'static str) -> (usize, &'static ProbeSlot) {
+        let bucket = (addr >> 4) & (consts::CALLSITE_CACHE_LEN - 1);
+        if let Some((cached_addr, id, slot)) = self.callsites[bucket]
+            && cached_addr == addr
+        {
+            return (id, slot);
+        }
+        if let Some(&(_, id, slot)) = self
+            .extra_callsites
             .iter()
-            .filter(|event| event.probe == probe)
-            .copied()
-            .collect()
-    }
-
-    fn intern(&mut self, probe: &str) -> &'static str {
-        if let Some(name) = self.names.get(probe) {
-            return name;
+            .find(|(cached, ..)| *cached == addr)
+        {
+            return (id, slot);
         }
-        let name: &'static str = Box::leak(probe.into());
-        self.names.insert(name);
-        name
+        let (id, slot) = lock(&CATALOG).register_static(name);
+        if self.callsites[bucket].is_none() {
+            self.callsites[bucket] = Some((addr, id, slot));
+        } else {
+            self.extra_callsites.push((addr, id, slot));
+        }
+        (id, slot)
     }
 
-    fn overflowed(&self) -> impl Iterator<Item = &ProbeTally> {
-        let mut probes = self
-            .probes
-            .values()
-            .filter(|tally| tally.overflowed())
-            .collect::<Vec<_>>();
-        probes.sort_unstable_by_key(|tally| tally.first_seen);
-        probes.into_iter()
-    }
-
-    fn tally(&self, probe: &str) -> Option<&ProbeTally> {
-        self.probes.get(probe)
+    fn resolve_dynamic(&mut self, name: &str) -> (usize, &'static ProbeSlot) {
+        if let Some(&(_, id, slot)) = self.dyn_names.iter().find(|(cached, ..)| *cached == name) {
+            return (id, slot);
+        }
+        let (id, slot) = lock(&CATALOG).intern(name);
+        self.dyn_names.push((slot.name, id, slot));
+        (id, slot)
     }
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    names: BTreeSet::new(),
-    events: Vec::new(),
-    probes: BTreeMap::new(),
-    recorded: None,
-    waiting: 0,
-});
+impl Drop for TlsLane {
+    fn drop(&mut self) {
+        if self.registered {
+            lock(&REGISTRY).archive_lane(&self.lane);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_LANE: RefCell<TlsLane> = RefCell::new(TlsLane::new());
+}
+
+static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::new());
+static REGISTRY: Mutex<LaneRegistry> = Mutex::new(LaneRegistry::new());
 static SCOPE: Mutex<()> = Mutex::new(());
-/// Thread that owns the live recording and the handle nested scopes join,
-/// while one is open.
 static NESTING: Mutex<Option<(ThreadId, Arc<Notify>)>> = Mutex::new(None);
-/// Lock-free gate for the probe hot path: set only while a [`Scope`] lives.
-static ARMED: AtomicBool = AtomicBool::new(false);
+static WAIT_NOTIFY: Mutex<Option<Arc<Notify>>> = Mutex::new(None);
+static ACTIVE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+static LAST_THREAD_DROPPED_WARNING: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -202,30 +525,202 @@ pub fn scope() -> Scope {
     }
     let serial = lock(&SCOPE);
     let recorded = Arc::new(Notify::default());
-    {
-        let mut state = lock(&STATE);
-        state.events = Vec::new();
-        state.probes = BTreeMap::new();
-        state.recorded = Some(Arc::clone(&recorded));
-        state.waiting = 0;
-    }
+    let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    SEQUENCE.store(0, Ordering::Relaxed);
+    WAITING.store(0, Ordering::Relaxed);
+    lock(&CATALOG).reset_slots(epoch);
+    lock(&REGISTRY).clear(epoch);
+    *lock(&WAIT_NOTIFY) = Some(Arc::clone(&recorded));
     *lock(&NESTING) = Some((here, Arc::clone(&recorded)));
-    tracing::debug!(
-        state = ?ptr::from_ref(&STATE),
-        state_bytes = size_of_val(&STATE),
-        "USDT recording opened"
-    );
-    ARMED.store(true, Ordering::Release);
+    ACTIVE_EPOCH.store(epoch, Ordering::Release);
     Scope {
         recorded,
         serial: Some(serial),
     }
 }
 
+struct MergedTally {
+    latest: ProbeEvent,
+    last_seq: u64,
+    first_seq: u64,
+    fired: usize,
+}
+
+impl MergedTally {
+    fn overflowed(&self) -> bool {
+        self.fired > MAX_EVENTS
+    }
+}
+
+fn merge_tally_into(dst: &mut Vec<Option<MergedTally>>, probe_id: usize, tally: &LocalTally) {
+    if !tally.present {
+        return;
+    }
+    let Some(event) = tally.latest else {
+        return;
+    };
+    if probe_id >= dst.len() {
+        dst.resize_with(probe_id + 1, || None);
+    }
+    match &mut dst[probe_id] {
+        Some(acc) => {
+            if tally.first_seq < acc.first_seq {
+                acc.first_seq = tally.first_seq;
+            }
+            if tally.last_seq >= acc.last_seq {
+                acc.last_seq = tally.last_seq;
+                acc.latest = event;
+            }
+            acc.fired = acc.fired.saturating_add(tally.fired);
+        }
+        slot => {
+            *slot = Some(MergedTally {
+                latest: event,
+                last_seq: tally.last_seq,
+                first_seq: tally.first_seq,
+                fired: tally.fired,
+            });
+        }
+    }
+}
+
+struct StreamCursor<'a> {
+    head: &'a RecordedEvent,
+    iter: ChunkIter<'a>,
+}
+
+impl PartialEq for StreamCursor<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.head.seq == other.head.seq
+    }
+}
+
+impl Eq for StreamCursor<'_> {}
+
+impl PartialOrd for StreamCursor<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StreamCursor<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.head.seq.cmp(&other.head.seq)
+    }
+}
+
+fn merge_streams(streams: &[&ChunkedEvents], probe_filter: Option<&str>) -> Vec<ProbeEvent> {
+    let mut heap = BinaryHeap::new();
+    for stream in streams {
+        let mut iter = stream.iter_matching(probe_filter);
+        if let Some(head) = iter.next() {
+            heap.push(Reverse(StreamCursor { head, iter }));
+        }
+    }
+    if heap.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if heap.len() == 1
+        && let Some(Reverse(single)) = heap.pop()
+    {
+        out.push(single.head.event);
+        out.extend(single.iter.map(|item| item.event));
+        return out;
+    }
+    while let Some(Reverse(mut cursor)) = heap.pop() {
+        out.push(cursor.head.event);
+        if let Some(next) = cursor.iter.next() {
+            cursor.head = next;
+            heap.push(Reverse(cursor));
+        }
+    }
+    out
+}
+
+fn snapshot_all(probe_filter: Option<&str>) -> (Vec<ProbeEvent>, Vec<MergedTally>) {
+    let epoch = ACTIVE_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let reg = lock(&REGISTRY);
+    if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+        return (Vec::new(), Vec::new());
+    }
+    let mut live_guards = Vec::with_capacity(reg.live.len());
+    for lane in &reg.live {
+        live_guards.push(lock(&lane.data));
+    }
+    let mut tallies = Vec::new();
+    for (probe_id, tally) in reg.archived_tallies.iter().enumerate() {
+        merge_tally_into(&mut tallies, probe_id, tally);
+    }
+    let mut streams = Vec::with_capacity(reg.archived_streams.len() + live_guards.len());
+    for stream in &reg.archived_streams {
+        streams.push(stream);
+    }
+    for data in &live_guards {
+        if data.epoch == epoch {
+            for (probe_id, tally) in data.tallies.iter().enumerate() {
+                merge_tally_into(&mut tallies, probe_id, tally);
+            }
+            streams.push(&data.events);
+        }
+    }
+    let events = merge_streams(&streams, probe_filter);
+    drop(live_guards);
+    drop(reg);
+    let mut merged = tallies.into_iter().flatten().collect::<Vec<_>>();
+    merged.sort_unstable_by_key(|tally| tally.first_seq);
+    (events, merged)
+}
+
+fn snapshot_probe_tally(probe: &str) -> Option<MergedTally> {
+    let epoch = ACTIVE_EPOCH.load(Ordering::Acquire);
+    if epoch == 0 {
+        return None;
+    }
+    let (probe_id, _) = lock(&CATALOG).lookup(probe)?;
+    let reg = lock(&REGISTRY);
+    if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+        return None;
+    }
+    let mut dst = Vec::new();
+    if let Some(tally) = reg.archived_tallies.get(probe_id) {
+        merge_tally_into(&mut dst, probe_id, tally);
+    }
+    for lane in &reg.live {
+        let data = lock(&lane.data);
+        if data.epoch == epoch
+            && let Some(tally) = data.tallies.get(probe_id)
+        {
+            merge_tally_into(&mut dst, probe_id, tally);
+        }
+    }
+    drop(reg);
+    dst.into_iter().flatten().next()
+}
+
 /// Every firing recorded by the live [`Scope`], in order.
+///
+/// # Panics
+///
+/// Panics when any probe overflowed [`MAX_EVENTS`] firings in this scope.
 #[must_use]
 pub fn events() -> Vec<ProbeEvent> {
-    lock(&STATE).history().to_vec()
+    let (events, tallies) = snapshot_all(None);
+    let overflowed = tallies
+        .iter()
+        .filter(|tally| tally.overflowed())
+        .map(|tally| format!("{} x{}", tally.latest.probe, tally.fired))
+        .collect::<Vec<_>>();
+    assert!(
+        overflowed.is_empty(),
+        "usdt scope history overflowed {MAX_EVENTS} firings of {}; \
+         read the probes under test with `events_of`",
+        overflowed.join(", ")
+    );
+    events
 }
 
 /// The firings recorded so far, and whether any probe stopped entering them.
@@ -235,30 +730,50 @@ pub fn events() -> Vec<ProbeEvent> {
 /// reporting the assertion the test was already failing.
 #[must_use]
 pub fn recorded() -> (Vec<ProbeEvent>, bool) {
-    let state = lock(&STATE);
-    (
-        state.events.clone(),
-        state.probes.values().any(ProbeTally::overflowed),
-    )
+    let (events, tallies) = snapshot_all(None);
+    let overflowed = tallies.iter().any(MergedTally::overflowed);
+    (events, overflowed)
 }
 
 /// The latest firing of `probe` recorded by the live [`Scope`].
 #[must_use]
 pub fn last(probe: &str) -> Option<ProbeEvent> {
-    lock(&STATE).tally(probe).map(|tally| tally.latest)
+    snapshot_probe_tally(probe).map(|tally| tally.latest)
 }
 
 /// Number of firings of `probe`, including any past the history cap.
 #[must_use]
 pub fn count(probe: &str) -> usize {
-    lock(&STATE).tally(probe).map_or(0, |tally| tally.fired)
+    snapshot_probe_tally(probe).map_or(0, |tally| tally.fired)
 }
 
 /// Every firing of `probe` recorded by the live [`Scope`], in order. Fails
 /// only when that probe overflowed, whatever the other probes did.
+///
+/// # Panics
+///
+/// Panics when `probe` overflowed [`MAX_EVENTS`] firings in this scope.
 #[must_use]
 pub fn events_of(probe: &str) -> Vec<ProbeEvent> {
-    lock(&STATE).history_of(probe)
+    if let Some(tally) = snapshot_probe_tally(probe) {
+        assert!(
+            !tally.overflowed(),
+            "usdt scope history overflowed {MAX_EVENTS} firings of {probe} \
+             ({} fired); scope the observation to the operation under test",
+            tally.fired
+        );
+    } else {
+        return Vec::new();
+    }
+    snapshot_all(Some(probe)).0
+}
+
+struct WaitGuard;
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Scope {
@@ -280,7 +795,8 @@ impl Scope {
     /// Describe a wait that ran out of budget: which probes it did see, so
     /// the failure names the missing firing.
     fn unsatisfied_wait() -> String {
-        let (events, overflowed) = recorded();
+        let (events, tallies) = snapshot_all(None);
+        let overflowed = tallies.iter().any(MergedTally::overflowed);
         let mut counts: Vec<(&'static str, usize, ProbeEvent)> = Vec::new();
         for event in &events {
             match counts.iter_mut().find(|(probe, ..)| *probe == event.probe) {
@@ -291,7 +807,7 @@ impl Scope {
                 None => counts.push((event.probe, 1, *event)),
             }
         }
-        counts.sort_unstable_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+        counts.sort_unstable_by_key(|(_, count, _)| Reverse(*count));
         let seen = counts
             .iter()
             .map(|(probe, count, latest)| {
@@ -305,8 +821,9 @@ impl Scope {
             .collect::<Vec<_>>()
             .join("; ");
         let overflow = if overflowed {
-            let probes = lock(&STATE)
-                .overflowed()
+            let probes = tallies
+                .iter()
+                .filter(|tally| tally.overflowed())
                 .map(|tally| format!("{} x{}", tally.latest.probe, tally.fired))
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -340,15 +857,16 @@ impl Scope {
     {
         loop {
             let recorded = self.recorded.notified();
-            {
-                let mut state = lock(&STATE);
-                if holds(&state.events) {
-                    return;
-                }
-                state.waiting += 1;
+            let guard = {
+                WAITING.fetch_add(1, Ordering::SeqCst);
+                WaitGuard
+            };
+            let current = snapshot_all(None).0;
+            if holds(&current) {
+                return;
             }
             let woken = timeout(__hang_detector.remaining(), recorded).await;
-            lock(&STATE).waiting -= 1;
+            drop(guard);
             if woken.is_err() {
                 hang_tick!(Self::unsatisfied_wait());
             } else {
@@ -364,11 +882,10 @@ impl Drop for Scope {
             return;
         }
         *lock(&NESTING) = None;
-        ARMED.store(false, Ordering::Release);
-        let mut state = lock(&STATE);
-        state.recorded = None;
-        state.events = Vec::new();
-        state.probes = BTreeMap::new();
+        ACTIVE_EPOCH.store(0, Ordering::Release);
+        *lock(&WAIT_NOTIFY) = None;
+        WAITING.store(0, Ordering::Relaxed);
+        lock(&REGISTRY).clear(0);
     }
 }
 
@@ -384,99 +901,416 @@ where
 
 struct UsdtLayer;
 
-impl<S: Subscriber> Layer<S> for UsdtLayer {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        if !ARMED.load(Ordering::Acquire) {
-            return;
-        }
-        let wall_time = WallInstant::now();
-        let mut visitor = ProbeVisitor {
-            probe: None,
-            fields: [("", 0); consts::MAX_FIELDS],
-            len: 0,
-        };
-        let mut state = lock(&STATE);
-        if state.recorded.is_none() {
-            return;
-        }
-        event.record(&mut FieldVisitor {
-            state: &mut state,
-            visitor: &mut visitor,
-        });
-        let Some(probe) = visitor.probe else {
-            return;
-        };
-        let metadata = event.metadata();
-        let recorded_event = ProbeEvent {
-            probe,
-            target: metadata.target(),
-            file: metadata.file(),
-            line: metadata.line(),
-            thread: thread::current().id(),
-            wall_time,
-            fields: visitor.fields,
-            len: visitor.len,
-        };
-        let first_seen = state.probes.len();
-        let tally = state.probes.entry(probe).or_insert_with(|| ProbeTally {
-            latest: recorded_event,
-            fired: 0,
-            first_seen,
-        });
-        tally.latest = recorded_event;
-        tally.fired += 1;
-        let fired = tally.fired;
-        if fired <= MAX_EVENTS {
-            state.events.push(recorded_event);
-        }
-        let waiter = state.recorded.clone().filter(|_| state.waiting > 0);
-        drop(state);
-        if let Some(recorded) = waiter {
-            recorded.notify_one();
-        }
+fn notify_waiters() {
+    fence(Ordering::SeqCst);
+    if WAITING.load(Ordering::Acquire) > 0
+        && let Some(notify) = lock(&WAIT_NOTIFY).clone()
+    {
+        notify.notify_one();
     }
 }
 
-struct ProbeVisitor {
-    probe: Option<&'static str>,
+fn push_field(
+    fields: &mut [(&'static str, u64); consts::MAX_FIELDS],
+    len: &mut usize,
+    field: &Field,
+    value: u64,
+) {
+    if let Some(slot) = fields.get_mut(*len) {
+        *slot = (field.name(), value);
+        *len += 1;
+    }
+}
+
+struct StaticFieldVisitor {
     fields: [(&'static str, u64); consts::MAX_FIELDS],
     len: usize,
 }
 
-struct FieldVisitor<'a> {
-    visitor: &'a mut ProbeVisitor,
-    state: &'a mut State,
-}
+impl Visit for StaticFieldVisitor {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 
-impl FieldVisitor<'_> {
-    fn push(&mut self, field: &Field, value: u64) {
-        let visitor = &mut *self.visitor;
-        if let Some(slot) = visitor.fields.get_mut(visitor.len) {
-            *slot = (field.name(), value);
-            visitor.len += 1;
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if let Ok(value) = u64::try_from(value) {
+            push_field(&mut self.fields, &mut self.len, field, value);
         }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        push_field(&mut self.fields, &mut self.len, field, value);
     }
 }
 
-impl Visit for FieldVisitor<'_> {
+struct DynFieldVisitor<'a> {
+    tls: &'a mut TlsLane,
+    resolved: Option<(usize, &'static ProbeSlot)>,
+    fields: [(&'static str, u64); consts::MAX_FIELDS],
+    len: usize,
+}
+
+impl Visit for DynFieldVisitor<'_> {
     fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 
-    /// Session-axis frames arrive as `i64`; a negative one has no `u64`
-    /// reading, so it stays absent and the reader asking for it fails loudly.
     fn record_i64(&mut self, field: &Field, value: i64) {
         if let Ok(value) = u64::try_from(value) {
-            self.push(field, value);
+            push_field(&mut self.fields, &mut self.len, field, value);
         }
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "probe" {
-            self.visitor.probe = Some(self.state.intern(value));
+            self.resolved = Some(self.tls.resolve_dynamic(value));
         }
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.push(field, value);
+        push_field(&mut self.fields, &mut self.len, field, value);
+    }
+}
+
+fn record_fast(
+    epoch: u64,
+    probe_id: usize,
+    slot: &'static ProbeSlot,
+    recorded_event: ProbeEvent,
+    lane: &ThreadLane,
+) -> bool {
+    let mut need_gate = false;
+    let mut fallback = false;
+    let mut batch_added = 0usize;
+    {
+        let mut data = lock(&lane.data);
+        if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        if slot.mode.load(Ordering::Acquire) != consts::MODE_FAST {
+            fallback = true;
+        } else {
+            data.reset_if_needed(epoch);
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            data.events.push(RecordedEvent {
+                seq,
+                event: recorded_event,
+            });
+            let tally = data.tally_mut(probe_id);
+            tally.observe(seq, recorded_event);
+            tally.fired += 1;
+            tally.batch += 1;
+            if tally.batch >= consts::BATCH_SIZE {
+                batch_added = tally.batch;
+                tally.batch = 0;
+            }
+        }
+        drop(data);
+    }
+    if batch_added > 0 {
+        let approx = slot.approx_fired.fetch_add(batch_added, Ordering::Relaxed) + batch_added;
+        if approx >= MAX_EVENTS - consts::GATE_HEADROOM {
+            need_gate = true;
+        }
+    }
+    if need_gate {
+        slot.enter_cap_gate(epoch, probe_id);
+    }
+    if fallback {
+        return match slot.mode.load(Ordering::Acquire) {
+            consts::MODE_CLOSED => record_closed(epoch, probe_id, recorded_event, lane),
+            _ => record_gated(epoch, probe_id, slot, recorded_event, lane),
+        };
+    }
+    true
+}
+
+fn record_gated(
+    epoch: u64,
+    probe_id: usize,
+    slot: &'static ProbeSlot,
+    recorded_event: ProbeEvent,
+    lane: &ThreadLane,
+) -> bool {
+    let (admitted, seq, should_close) = {
+        let mut cap = lock(&slot.cap);
+        if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        if cap.epoch != epoch {
+            cap.epoch = epoch;
+            cap.exact_fired = 0;
+        }
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let (admitted, should_close) = if cap.exact_fired < MAX_EVENTS {
+            cap.exact_fired += 1;
+            (true, cap.exact_fired == MAX_EVENTS)
+        } else {
+            (false, true)
+        };
+        drop(cap);
+        (admitted, seq, should_close)
+    };
+    if should_close {
+        slot.mode.store(consts::MODE_CLOSED, Ordering::Release);
+    }
+    let mut data = lock(&lane.data);
+    if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    data.reset_if_needed(epoch);
+    if admitted {
+        data.events.push(RecordedEvent {
+            seq,
+            event: recorded_event,
+        });
+    }
+    let tally = data.tally_mut(probe_id);
+    tally.observe(seq, recorded_event);
+    tally.fired += 1;
+    drop(data);
+    true
+}
+
+fn record_closed(
+    epoch: u64,
+    probe_id: usize,
+    recorded_event: ProbeEvent,
+    lane: &ThreadLane,
+) -> bool {
+    let mut data = lock(&lane.data);
+    if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    data.reset_if_needed(epoch);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tally = data.tally_mut(probe_id);
+    tally.observe(seq, recorded_event);
+    tally.fired += 1;
+    drop(data);
+    true
+}
+
+fn record_reentrant_or_teardown(
+    epoch: u64,
+    wall_time: WallInstant,
+    metadata: &'static Metadata<'static>,
+    event: &Event<'_>,
+) {
+    struct TempVisitor {
+        probe: Option<&'static str>,
+        fields: [(&'static str, u64); consts::MAX_FIELDS],
+        len: usize,
+    }
+    impl Visit for TempVisitor {
+        fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            if let Ok(value) = u64::try_from(value) {
+                push_field(&mut self.fields, &mut self.len, field, value);
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "probe" {
+                self.probe = Some(lock(&CATALOG).intern(value).1.name);
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            push_field(&mut self.fields, &mut self.len, field, value);
+        }
+    }
+
+    let static_name = (!metadata.name().starts_with("event ")).then_some(metadata.name());
+    let mut visitor = TempVisitor {
+        probe: static_name,
+        fields: [("", 0); consts::MAX_FIELDS],
+        len: 0,
+    };
+    event.record(&mut visitor);
+    let Some(probe) = visitor.probe else {
+        return;
+    };
+    let (probe_id, slot) = lock(&CATALOG).register_static(probe);
+    let recorded_event = ProbeEvent {
+        probe: slot.name,
+        target: metadata.target(),
+        file: metadata.file(),
+        line: metadata.line(),
+        thread: thread::current().id(),
+        wall_time,
+        fields: visitor.fields,
+        len: visitor.len,
+    };
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let admitted = {
+        let mut cap = lock(&slot.cap);
+        if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        if cap.epoch != epoch {
+            cap.epoch = epoch;
+            cap.exact_fired = 0;
+        }
+        if cap.exact_fired < MAX_EVENTS {
+            cap.exact_fired += 1;
+            true
+        } else {
+            false
+        }
+    };
+    let mut tally = LocalTally::EMPTY;
+    tally.observe(seq, recorded_event);
+    tally.fired = 1;
+    let mut reg = lock(&REGISTRY);
+    if ACTIVE_EPOCH.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    reg.archive_tally(probe_id, &tally);
+    if admitted {
+        let mut chunk = ChunkedEvents::default();
+        chunk.push(RecordedEvent {
+            seq,
+            event: recorded_event,
+        });
+        reg.archived_streams.push(chunk);
+    }
+    drop(reg);
+    if !LAST_THREAD_DROPPED_WARNING.swap(true, Ordering::Relaxed) {
+        tracing::trace!("probe fired after thread-local lane drop");
+    }
+    notify_waiters();
+}
+
+impl<S: Subscriber> Layer<S> for UsdtLayer {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let epoch = ACTIVE_EPOCH.load(Ordering::Acquire);
+        if epoch == 0 {
+            return;
+        }
+        let wall_time = WallInstant::now();
+        let metadata = event.metadata();
+        let static_name = (!metadata.name().starts_with("event ")).then_some(metadata.name());
+        let has_probe_field = metadata.fields().field("probe").is_some();
+
+        let captured = TLS_LANE.try_with(|cell| {
+            let Ok(mut tls) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let (probe_id, slot, fields, len) = if let Some(name) = static_name
+                && !has_probe_field
+            {
+                let (id, slot) = tls.resolve_static(std::ptr::from_ref(metadata) as usize, name);
+                let mut visitor = StaticFieldVisitor {
+                    fields: [("", 0); consts::MAX_FIELDS],
+                    len: 0,
+                };
+                event.record(&mut visitor);
+                (id, slot, visitor.fields, visitor.len)
+            } else {
+                let initial = static_name
+                    .map(|name| tls.resolve_static(std::ptr::from_ref(metadata) as usize, name));
+                let mut visitor = DynFieldVisitor {
+                    tls: &mut tls,
+                    resolved: initial,
+                    fields: [("", 0); consts::MAX_FIELDS],
+                    len: 0,
+                };
+                event.record(&mut visitor);
+                let (id, slot) = visitor.resolved?;
+                (id, slot, visitor.fields, visitor.len)
+            };
+            let recorded_event = ProbeEvent {
+                probe: slot.name,
+                target: metadata.target(),
+                file: metadata.file(),
+                line: metadata.line(),
+                thread: tls.thread_id,
+                wall_time,
+                fields,
+                len,
+            };
+            let lane = tls.ensure_registered();
+            Some((probe_id, slot, recorded_event, lane))
+        });
+
+        let Ok(maybe_captured) = captured else {
+            record_reentrant_or_teardown(epoch, wall_time, metadata, event);
+            return;
+        };
+        let Some((probe_id, slot, recorded_event, lane)) = maybe_captured else {
+            return;
+        };
+
+        let recorded_ok = match slot.mode.load(Ordering::Acquire) {
+            consts::MODE_FAST => record_fast(epoch, probe_id, slot, recorded_event, &lane),
+            consts::MODE_CLOSED => record_closed(epoch, probe_id, recorded_event, &lane),
+            _ => record_gated(epoch, probe_id, slot, recorded_event, &lane),
+        };
+        if recorded_ok {
+            notify_waiters();
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(super) fn catalog_len() -> usize {
+        lock(&CATALOG).by_name.len()
+    }
+
+    pub(super) fn recorded_probe_count() -> usize {
+        snapshot_all(None).1.len()
+    }
+
+    pub(super) fn overflowed_summary() -> Vec<(&'static str, usize)> {
+        snapshot_all(None)
+            .1
+            .into_iter()
+            .filter(MergedTally::overflowed)
+            .map(|tally| (tally.latest.probe, tally.fired))
+            .collect()
+    }
+
+    pub(super) fn set_probe_fired_for_test(probe: &str, fired: usize) {
+        let epoch = ACTIVE_EPOCH.load(Ordering::Acquire);
+        let (probe_id, slot) = lock(&CATALOG).intern(probe);
+        {
+            let mut reg = lock(&REGISTRY);
+            if let Some(acc) = reg.archived_tallies.get_mut(probe_id) {
+                acc.fired = 0;
+            }
+            for lane in &reg.live {
+                let mut data = lock(&lane.data);
+                if data.epoch == epoch
+                    && let Some(tally) = data.tallies.get_mut(probe_id)
+                {
+                    tally.fired = 0;
+                    tally.batch = 0;
+                }
+            }
+        }
+        let lane = TLS_LANE.with(|cell| cell.borrow_mut().ensure_registered());
+        {
+            let mut data = lock(&lane.data);
+            data.reset_if_needed(epoch);
+            let tally = data.tally_mut(probe_id);
+            tally.fired = fired;
+            tally.batch = 0;
+            drop(data);
+        }
+        slot.approx_fired.store(fired, Ordering::Relaxed);
+        let mut cap = lock(&slot.cap);
+        cap.epoch = epoch;
+        cap.exact_fired = fired;
+        drop(cap);
+        let next_mode = if fired >= MAX_EVENTS {
+            consts::MODE_CLOSED
+        } else if fired >= MAX_EVENTS - consts::GATE_HEADROOM {
+            consts::MODE_CAP_GATE
+        } else {
+            consts::MODE_FAST
+        };
+        slot.mode.store(next_mode, Ordering::Release);
     }
 }
 
@@ -486,6 +1320,11 @@ mod keyed_parity;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use kithara_platform::time::{Duration, WallInstant};
 
     use super::{MAX_EVENTS, SCOPE, count, events, events_of, lock, recorded, scope};
@@ -528,6 +1367,50 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].probe, "first");
         assert_eq!(events[1].field("value"), Some(2));
+    }
+
+    #[test]
+    fn per_thread_lanes_merge_in_exact_firing_order() {
+        crate::test::setup_tracing();
+        let trace = scope();
+        let turn = Arc::new(AtomicUsize::new(0));
+        let steps = 400usize;
+        let t0 = {
+            let turn = Arc::clone(&turn);
+            std::thread::spawn(move || {
+                for step in (0..steps).step_by(2) {
+                    while turn.load(Ordering::Acquire) != step {
+                        std::hint::spin_loop();
+                    }
+                    fire("ordered_pair", step as u64);
+                    turn.store(step + 1, Ordering::Release);
+                }
+            })
+        };
+        let t1 = {
+            let turn = Arc::clone(&turn);
+            std::thread::spawn(move || {
+                for step in (1..steps).step_by(2) {
+                    while turn.load(Ordering::Acquire) != step {
+                        std::hint::spin_loop();
+                    }
+                    fire("ordered_pair", step as u64);
+                    turn.store(step + 1, Ordering::Release);
+                }
+            })
+        };
+        t0.join().expect("thread 0");
+        t1.join().expect("thread 1");
+
+        let ordered = trace.events_of("ordered_pair");
+        drop(trace);
+        assert_eq!(ordered.len(), steps);
+        let values = ordered
+            .iter()
+            .map(|event| event.field("value").expect("value field"))
+            .collect::<Vec<_>>();
+        let expected = (0..steps as u64).collect::<Vec<_>>();
+        assert_eq!(values, expected);
     }
 
     #[test]

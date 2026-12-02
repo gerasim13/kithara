@@ -123,6 +123,9 @@ pub fn init_tracing(filter: EnvFilter) {
         use tracing_subscriber::{Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
         let fmt_layer = tracing_subscriber::fmt::layer()
+            .event_format(ProbeFormat {
+                inner: tracing_subscriber::fmt::format::Format::default(),
+            })
             .with_test_writer()
             .with_filter(filter);
         let _ = tracing_subscriber::registry()
@@ -142,6 +145,56 @@ pub fn init_tracing(filter: EnvFilter) {
         let subscriber = tracing_subscriber::registry().with(filter);
         let subscriber = subscriber.with(WASMLayer::new(config.build()));
         let _ = subscriber.try_init();
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(rtsan)))]
+struct ProbeFormat<F> {
+    inner: F,
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(rtsan)))]
+impl<S, N, F> tracing_subscriber::fmt::FormatEvent<S, N> for ProbeFormat<F>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+    F: tracing_subscriber::fmt::FormatEvent<S, N>,
+{
+    fn format_event(
+        &self,
+        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        use tracing_subscriber::fmt::{FormatFields as _, format::Writer};
+
+        let meta = event.metadata();
+        if !meta.target().ends_with("_probe")
+            || meta.name().starts_with("event ")
+            || meta.fields().field("probe").is_some()
+        {
+            return self.inner.format_event(ctx, writer, event);
+        }
+
+        let mut fields = String::new();
+        ctx.format_fields(Writer::new(&mut fields), event)?;
+        let mut line = String::new();
+        self.inner
+            .format_event(ctx, Writer::new(&mut line), event)?;
+
+        let Some(prefix) = line
+            .strip_suffix('\n')
+            .and_then(|rest| rest.strip_suffix(fields.as_str()))
+        else {
+            return writer.write_str(&line);
+        };
+        writer.write_str(prefix)?;
+        write!(writer, "probe={:?}", meta.name())?;
+        if !fields.is_empty() {
+            writer.write_char(' ')?;
+            writer.write_str(&fields)?;
+        }
+        writeln!(writer)
     }
 }
 
@@ -182,6 +235,52 @@ mod tests {
             reader.read_to_string(&mut output).expect("read trace");
             assert!(output.contains("abr diagnostic"), "{output}");
             assert!(output.contains("transport diagnostic"), "{output}");
+        }
+
+        #[test]
+        fn probe_format_preserves_probe_name_in_fmt_output() {
+            let file = Arc::new(tempfile::tempfile().expect("trace output"));
+            let inner = tracing_subscriber::fmt::format()
+                .with_ansi(false)
+                .without_time();
+            let fmt = tracing_subscriber::fmt::layer()
+                .event_format(super::super::ProbeFormat { inner })
+                .with_writer(Arc::clone(&file))
+                .with_filter(tracing_subscriber::EnvFilter::new("trace"));
+            let subscriber = tracing_subscriber::registry().with(fmt);
+
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::event!(
+                    name: "advance",
+                    target: "kithara_sync_probe",
+                    tracing::Level::TRACE,
+                    { frames = 64_u64 }
+                );
+                tracing::event!(
+                    name: "idle_tick",
+                    target: "kithara_sync_probe",
+                    tracing::Level::TRACE,
+                    {}
+                );
+                tracing::event!(
+                    target: "kithara_sync_probe",
+                    tracing::Level::TRACE,
+                    probe = "manual_probe",
+                    count = 2_u64
+                );
+            });
+
+            let mut reader = file.try_clone().expect("trace reader");
+            reader.rewind().expect("rewind trace");
+            let mut output = String::new();
+            reader.read_to_string(&mut output).expect("read trace");
+            assert!(output.contains("probe=\"advance\" frames=64"), "{output}");
+            assert!(output.contains("probe=\"idle_tick\""), "{output}");
+            assert!(
+                output.contains("probe=\"manual_probe\" count=2"),
+                "{output}"
+            );
+            assert_eq!(output.matches("probe=").count(), 3, "{output}");
         }
     }
 

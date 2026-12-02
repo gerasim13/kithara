@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    cell::RefCell,
     fmt::{self, Write as _},
     hash::{Hash as _, Hasher},
     sync::{
@@ -37,10 +37,10 @@ mod consts {
     /// on every call and would flush rare FSM-transition DEBUG lines out of a
     /// shared ring within milliseconds.
     pub(super) const MAX_EVENTS: usize = 256;
-
+    pub(super) const RING_MASK: usize = MAX_EVENTS - 1;
     pub(super) const MAX_EVENT_BYTES: usize = 512;
 
-    /// Capacity of the stack capture buffer for string and `Debug` fields.
+    /// Capacity of the capture buffer for string and `Debug` fields.
     /// Four extra bytes beyond [`MAX_EVENT_BYTES`] guarantee that any char-boundary
     /// truncation in the capture buffer still exceeds [`MAX_EVENT_BYTES`] when
     /// formatted lazily, producing the exact same truncation point as eager formatting.
@@ -50,29 +50,18 @@ mod consts {
     pub(super) const DEDUP_WINDOW: usize = 16;
 
     /// Inline text storage per ring entry; fits probe names and short messages
-    /// without heap allocation while spilling longer payloads to a boxed slice.
+    /// without heap allocation while spilling longer payloads to a reusable string.
     pub(super) const INLINE_TEXT_BYTES: usize = 64;
+
+    /// Inline span storage per ring entry.
+    pub(super) const INLINE_SPANS: usize = 4;
 
     /// Inline field storage per ring entry; fits all `#[kithara::probe]` events
     /// without heap allocation.
     pub(super) const INLINE_FIELDS: usize = 8;
 
-    /// Stack field capacity during event capture (matches `tracing`'s 32-field limit).
-    pub(super) const MAX_CAPTURE_FIELDS: usize = 32;
-
-    /// Stack span capacity during event capture.
-    pub(super) const MAX_CAPTURE_SPANS: usize = 16;
-
     /// Prune exited thread lanes when live registry exceeds this count.
     pub(super) const PRUNE_THRESHOLD: usize = 32;
-
-    /// Fields a repeat is allowed to differ in and still fold.
-    ///
-    /// Every probe event carries a monotonic sequence, so comparing whole lines
-    /// made each firing unique and the fold never collapsed the probe lane.
-    /// The counters are excluded from the fold key only — the retained entry
-    /// keeps the first firing's counter values, and the fold count carries the tempo.
-    pub(super) const FOLD_COUNTERS: &[&str] = &["seq", "thread_seq"];
 
     pub(super) const TAG_U64: u8 = 1;
     pub(super) const TAG_I64: u8 = 2;
@@ -106,6 +95,21 @@ impl KeyHasher {
     #[inline]
     const fn mix(&mut self, word: u64) {
         self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+    }
+
+    #[inline]
+    fn write_field_header(&mut self, name: &str, tag: u8) {
+        let bytes = name.as_bytes();
+        if bytes.len() <= 7 {
+            let mut word = u64::from(tag) << 56;
+            for (shift, &byte) in bytes.iter().enumerate() {
+                word |= u64::from(byte) << (shift * 8);
+            }
+            self.mix(word ^ u64::try_from(bytes.len()).unwrap_or(0));
+        } else {
+            self.write(bytes);
+            self.mix(0xff00 | u64::from(tag));
+        }
     }
 }
 
@@ -206,6 +210,7 @@ impl ThreadLane {
 struct ThreadRecorder {
     events: Arc<ThreadLane>,
     probes: Arc<ThreadLane>,
+    scratch: RefCell<Box<CapturedEvent>>,
 }
 
 impl ThreadRecorder {
@@ -215,7 +220,11 @@ impl ThreadRecorder {
         let probes = Arc::new(ThreadLane::new(info));
         register(&EVENTS, Arc::clone(&events));
         register(&PROBES, Arc::clone(&probes));
-        Self { events, probes }
+        Self {
+            events,
+            probes,
+            scratch: RefCell::new(Box::new(CapturedEvent::empty())),
+        }
     }
 
     fn lane(&self, lane: Lane) -> &ThreadLane {
@@ -257,14 +266,7 @@ impl LaneRegistry {
         while index < self.live.len() {
             if self.live[index].exited.load(Ordering::Acquire) {
                 let lane = self.live.swap_remove(index);
-                let mut ring = lock(&lane.ring);
-                for entry in ring.entries.drain(..) {
-                    self.archived.push(ArchivedEntry {
-                        info: Arc::clone(&lane.info),
-                        entry,
-                    });
-                }
-                drop(ring);
+                lock(&lane.ring).drain_into(&lane.info, &mut self.archived);
                 pruned = true;
             } else {
                 index += 1;
@@ -278,106 +280,186 @@ impl LaneRegistry {
     }
 }
 
-#[derive(Default)]
 struct Ring {
-    entries: VecDeque<Entry>,
+    slots: Vec<Entry>,
+    keys: [u64; consts::MAX_EVENTS],
+    head: usize,
+    len: usize,
+}
+
+impl Default for Ring {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            keys: [0; consts::MAX_EVENTS],
+            head: 0,
+            len: 0,
+        }
+    }
 }
 
 impl Ring {
-    fn record(&mut self, event: CapturedEvent, at_ns: u128) {
+    fn record(&mut self, event: &CapturedEvent, at_ns: u128) {
         let key = event.key.finish();
-        let window = self.entries.len().saturating_sub(consts::DEDUP_WINDOW);
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .skip(window)
-            .find(|entry| entry.key == key)
-        {
-            entry.repeats = entry.repeats.saturating_add(1);
-            entry.first_ns = entry.first_ns.min(at_ns);
-            entry.last_ns = entry.last_ns.max(at_ns);
-            return;
-        }
-        if self.entries.len() == consts::MAX_EVENTS {
-            self.entries.pop_front();
+        let start = self.len.saturating_sub(consts::DEDUP_WINDOW);
+        for logical in start..self.len {
+            let phys = (self.head + logical) & consts::RING_MASK;
+            if self.keys[phys] == key {
+                let entry = &mut self.slots[phys];
+                entry.repeats = entry.repeats.saturating_add(1);
+                entry.first_ns = entry.first_ns.min(at_ns);
+                entry.last_ns = entry.last_ns.max(at_ns);
+                return;
+            }
         }
         let order = ORDER.fetch_add(1, Ordering::Relaxed);
-        self.entries.push_back(event.into_entry(key, order, at_ns));
+        if self.len < consts::MAX_EVENTS {
+            let phys = self.len;
+            self.keys[phys] = key;
+            if phys < self.slots.len() {
+                self.slots[phys].assign_from(event, key, order, at_ns);
+            } else {
+                self.slots
+                    .push(Entry::from_captured(event, key, order, at_ns));
+            }
+            self.len += 1;
+        } else {
+            let phys = self.head;
+            self.keys[phys] = key;
+            self.slots[phys].assign_from(event, key, order, at_ns);
+            self.head = (phys + 1) & consts::RING_MASK;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        (0..self.len).map(|offset| {
+            let phys = (self.head + offset) & consts::RING_MASK;
+            &self.slots[phys]
+        })
+    }
+
+    fn drain_into(&mut self, info: &Arc<ThreadInfo>, archived: &mut Vec<ArchivedEntry>) {
+        if self.head > 0 && self.len == self.slots.len() {
+            self.slots.rotate_left(self.head);
+        }
+        for entry in self.slots.drain(..self.len) {
+            archived.push(ArchivedEntry {
+                info: Arc::clone(info),
+                entry,
+            });
+        }
+        self.head = 0;
+        self.len = 0;
     }
 }
 
 type SpanRecord = (&'static str, Arc<str>);
 
-enum SpansStore {
-    None,
-    One(SpanRecord),
-    Many(Box<[SpanRecord]>),
+#[derive(Default)]
+struct SpansStore {
+    inline: ArrayVec<SpanRecord, { consts::INLINE_SPANS }>,
+    overflow: Vec<SpanRecord>,
 }
 
 impl SpansStore {
-    fn as_slice(&self) -> &[SpanRecord] {
-        match self {
-            Self::None => &[],
-            Self::One(span) => std::slice::from_ref(span),
-            Self::Many(spans) => spans,
+    fn from_captured(inline_src: &[SpanRecord], overflow_src: &[SpanRecord]) -> Self {
+        let mut store = Self::default();
+        store.assign_from(inline_src, overflow_src);
+        store
+    }
+
+    fn assign_from(&mut self, inline_src: &[SpanRecord], overflow_src: &[SpanRecord]) {
+        self.inline.clear();
+        self.overflow.clear();
+        for (name, fields) in inline_src.iter().chain(overflow_src.iter()) {
+            let record = (*name, Arc::clone(fields));
+            if let Err(err) = self.inline.try_push(record) {
+                self.overflow.push(err.element());
+            }
         }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SpanRecord> {
+        self.inline.iter().chain(self.overflow.iter())
     }
 }
 
+#[derive(Default)]
 struct FieldsStore {
     inline: ArrayVec<RecordedField, { consts::INLINE_FIELDS }>,
-    overflow: Option<Box<[RecordedField]>>,
+    overflow: Vec<RecordedField>,
 }
 
 impl FieldsStore {
-    fn from_captured(
-        fields: ArrayVec<RecordedField, { consts::MAX_CAPTURE_FIELDS }>,
-        overflow_fields: Option<Vec<RecordedField>>,
-    ) -> Self {
-        let mut inline = ArrayVec::new();
-        let mut extra = Vec::new();
-        let iter = overflow_fields.map_or_else(
-            || either_iter(fields.into_iter(), None),
-            |vec| either_iter(ArrayVec::new().into_iter(), Some(vec.into_iter())),
-        );
-        for field in iter {
-            if inline.try_push(field).is_err() {
-                extra.push(field);
-            }
-        }
-        Self {
-            inline,
-            overflow: (!extra.is_empty()).then(|| extra.into_boxed_slice()),
+    fn from_captured(inline_src: &[RecordedField], overflow_src: &[RecordedField]) -> Self {
+        let mut store = Self::default();
+        store.assign_from(inline_src, overflow_src);
+        store
+    }
+
+    fn assign_from(&mut self, inline_src: &[RecordedField], overflow_src: &[RecordedField]) {
+        self.inline.clear();
+        let _ = self.inline.try_extend_from_slice(inline_src);
+        self.overflow.clear();
+        if !overflow_src.is_empty() {
+            self.overflow.extend_from_slice(overflow_src);
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &RecordedField> {
-        self.inline
-            .iter()
-            .chain(self.overflow.as_deref().unwrap_or(&[]).iter())
+        self.inline.iter().chain(self.overflow.iter())
     }
 }
 
-fn either_iter<I, J, T>(first: I, second: Option<J>) -> impl Iterator<Item = T>
-where
-    I: Iterator<Item = T>,
-    J: Iterator<Item = T>,
-{
-    first.chain(second.into_iter().flatten())
-}
-
-enum TextStore {
-    Inline(ArrayString<{ consts::INLINE_TEXT_BYTES }>),
-    Heap(Box<str>),
+#[derive(Default)]
+struct TextStore {
+    inline: ArrayString<{ consts::INLINE_TEXT_BYTES }>,
+    heap: String,
+    use_heap: bool,
 }
 
 impl TextStore {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Inline(text) => text.as_str(),
-            Self::Heap(text) => text,
+    fn from_str(text: &str) -> Self {
+        let mut store = Self::default();
+        store.assign_from(text);
+        store
+    }
+
+    fn assign_from(&mut self, text: &str) {
+        if text.len() <= consts::INLINE_TEXT_BYTES {
+            self.inline.clear();
+            self.inline.push_str(text);
+            self.use_heap = false;
+        } else {
+            self.heap.clear();
+            self.heap.push_str(text);
+            self.use_heap = true;
         }
     }
+
+    fn as_str(&self) -> &str {
+        if self.use_heap {
+            &self.heap
+        } else {
+            self.inline.as_str()
+        }
+    }
+}
+
+fn encode_u128(value: u128) -> [u64; 2] {
+    let bytes = value.to_ne_bytes();
+    let (low, high) = bytes.split_at(8);
+    [
+        u64::from_ne_bytes(low.try_into().unwrap_or([0; 8])),
+        u64::from_ne_bytes(high.try_into().unwrap_or([0; 8])),
+    ]
+}
+
+fn decode_u128(words: [u64; 2]) -> u128 {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&words[0].to_ne_bytes());
+    bytes[8..].copy_from_slice(&words[1].to_ne_bytes());
+    u128::from_ne_bytes(bytes)
 }
 
 #[derive(Clone, Copy)]
@@ -390,8 +472,8 @@ struct RecordedField {
 enum RawValue {
     U64(u64),
     I64(i64),
-    U128(u128),
-    I128(i128),
+    U128([u64; 2]),
+    I128([u64; 2]),
     F64(f64),
     Bool(bool),
     Str {
@@ -416,67 +498,130 @@ struct Entry {
     repeats: u32,
     level: Level,
     target: &'static str,
+    static_probe: Option<&'static str>,
     spans: SpansStore,
     fields: FieldsStore,
     text: TextStore,
 }
 
-/// Stack-allocated scratchpad populated during `on_event` so folded events
+impl Entry {
+    fn from_captured(event: &CapturedEvent, key: u64, order: u64, at_ns: u128) -> Self {
+        Self {
+            first_ns: at_ns,
+            key,
+            last_ns: at_ns,
+            order,
+            repeats: 1,
+            level: event.level,
+            target: event.target,
+            static_probe: event.static_probe,
+            spans: SpansStore::from_captured(&event.spans_inline, &event.spans_overflow),
+            fields: FieldsStore::from_captured(&event.fields_inline, &event.fields_overflow),
+            text: TextStore::from_str(event.text.as_str()),
+        }
+    }
+
+    fn assign_from(&mut self, event: &CapturedEvent, key: u64, order: u64, at_ns: u128) {
+        self.first_ns = at_ns;
+        self.key = key;
+        self.last_ns = at_ns;
+        self.order = order;
+        self.repeats = 1;
+        self.level = event.level;
+        self.target = event.target;
+        self.static_probe = event.static_probe;
+        self.spans
+            .assign_from(&event.spans_inline, &event.spans_overflow);
+        self.fields
+            .assign_from(&event.fields_inline, &event.fields_overflow);
+        self.text.assign_from(event.text.as_str());
+    }
+}
+
+/// Reusable capture scratchpad populated during `on_event` so folded events
 /// never touch the heap and formatting is deferred until `tail()`/`probes_tail()`.
 struct CapturedEvent {
     level: Level,
     target: &'static str,
-    spans: ArrayVec<SpanRecord, { consts::MAX_CAPTURE_SPANS }>,
-    overflow_spans: Option<Vec<SpanRecord>>,
-    fields: ArrayVec<RecordedField, { consts::MAX_CAPTURE_FIELDS }>,
-    overflow_fields: Option<Vec<RecordedField>>,
+    static_probe: Option<&'static str>,
+    spans_inline: ArrayVec<SpanRecord, { consts::INLINE_SPANS }>,
+    spans_overflow: Vec<SpanRecord>,
+    fields_inline: ArrayVec<RecordedField, { consts::INLINE_FIELDS }>,
+    fields_overflow: Vec<RecordedField>,
     text: ArrayString<{ consts::MAX_CAPTURE_BYTES }>,
     key: KeyHasher,
 }
 
 impl CapturedEvent {
-    fn new(meta: &'static Metadata<'static>, thread_header_key: u64) -> Self {
+    fn empty() -> Self {
+        Self {
+            level: Level::TRACE,
+            target: "",
+            static_probe: None,
+            spans_inline: ArrayVec::new(),
+            spans_overflow: Vec::new(),
+            fields_inline: ArrayVec::new(),
+            fields_overflow: Vec::new(),
+            text: ArrayString::new(),
+            key: KeyHasher::new(),
+        }
+    }
+
+    fn reset(&mut self, lane: Lane, meta: &'static Metadata<'static>, thread_header_key: u64) {
+        let static_probe = if matches!(lane, Lane::Probe)
+            && !meta.name().starts_with("event ")
+            && meta.fields().field("probe").is_none()
+        {
+            Some(meta.name())
+        } else {
+            None
+        };
+        self.reset_for_meta(meta, thread_header_key, static_probe);
+    }
+
+    fn reset_for_meta(
+        &mut self,
+        meta: &'static Metadata<'static>,
+        thread_header_key: u64,
+        static_probe: Option<&'static str>,
+    ) {
         let level = *meta.level();
         let target = meta.target();
+        self.level = level;
+        self.target = target;
+        self.static_probe = static_probe;
+        self.spans_inline.clear();
+        self.spans_overflow.clear();
+        self.fields_inline.clear();
+        self.fields_overflow.clear();
+        self.text.clear();
+
         let mut key = KeyHasher::new();
         key.write_u8(level_tag(level));
         key.write(target.as_bytes());
         key.write_u8(0xff);
         key.write_u64(thread_header_key);
-        Self {
-            level,
-            target,
-            spans: ArrayVec::new(),
-            overflow_spans: None,
-            fields: ArrayVec::new(),
-            overflow_fields: None,
-            text: ArrayString::new(),
-            key,
+        if let Some(probe) = static_probe {
+            key.write_field_header("probe", consts::TAG_STR);
+            key.write_usize(probe.len());
+            key.write(probe.as_bytes());
         }
+        self.key = key;
     }
 
     fn push_span(&mut self, name: &'static str, fields: Arc<str>, span_key: u64) {
         self.key.write(name.as_bytes());
         self.key.write_u64(span_key);
-        if let Some(overflow) = self.overflow_spans.as_mut() {
-            overflow.push((name, fields));
-        } else if let Err(err) = self.spans.try_push((name, fields)) {
-            let mut overflow = Vec::with_capacity(self.spans.len() + 1);
-            overflow.extend(self.spans.drain(..));
-            overflow.push(err.element());
-            self.overflow_spans = Some(overflow);
+        let record = (name, fields);
+        if let Err(err) = self.spans_inline.try_push(record) {
+            self.spans_overflow.push(err.element());
         }
     }
 
     fn push_field(&mut self, name: &'static str, value: RawValue) {
         let field = RecordedField { name, value };
-        if let Some(overflow) = self.overflow_fields.as_mut() {
-            overflow.push(field);
-        } else if self.fields.try_push(field).is_err() {
-            let mut overflow = Vec::with_capacity(self.fields.len() + 1);
-            overflow.extend(self.fields.drain(..));
-            overflow.push(field);
-            self.overflow_fields = Some(overflow);
+        if self.fields_inline.try_push(field).is_err() {
+            self.fields_overflow.push(field);
         }
     }
 
@@ -496,43 +641,6 @@ impl CapturedEvent {
         };
         let end = u16::try_from(self.text.len()).unwrap_or(u16::MAX);
         (start, end, truncated)
-    }
-
-    fn into_entry(mut self, key: u64, order: u64, at_ns: u128) -> Entry {
-        let spans = if let Some(overflow) = self.overflow_spans {
-            SpansStore::Many(overflow.into_boxed_slice())
-        } else {
-            match self.spans.len() {
-                0 => SpansStore::None,
-                1 => self.spans.pop().map_or(SpansStore::None, SpansStore::One),
-                _ => SpansStore::Many(
-                    self.spans
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice(),
-                ),
-            }
-        };
-        let fields = FieldsStore::from_captured(self.fields, self.overflow_fields);
-        let text = if self.text.len() <= consts::INLINE_TEXT_BYTES {
-            let mut inline = ArrayString::new();
-            inline.push_str(self.text.as_str());
-            TextStore::Inline(inline)
-        } else {
-            TextStore::Heap(Box::from(self.text.as_str()))
-        };
-        Entry {
-            first_ns: at_ns,
-            key,
-            last_ns: at_ns,
-            order,
-            repeats: 1,
-            level: self.level,
-            target: self.target,
-            spans,
-            fields,
-            text,
-        }
     }
 }
 
@@ -597,7 +705,7 @@ fn snapshot(registry: &Mutex<LaneRegistry>) -> Vec<String> {
     }
     for lane in &guard.live {
         let ring = lock(&lane.ring);
-        for entry in &ring.entries {
+        for entry in ring.iter() {
             formatted.push((entry.order, format_entry(entry, &lane.info)));
         }
     }
@@ -623,6 +731,58 @@ fn format_entry(entry: &Entry, info: &ThreadInfo) -> String {
     }
 }
 
+fn format_field(writer: &mut LineWriter, field: &RecordedField, text: &str) {
+    let _ = writer.write_str(" ");
+    if field.name != "message" {
+        let _ = writer.write_str(field.name);
+        let _ = writer.write_str("=");
+    }
+    match field.value {
+        RawValue::U64(value) => {
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::I64(value) => {
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::U128(words) => {
+            let value = decode_u128(words);
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::I128(words) => {
+            let value = decode_u128(words).cast_signed();
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::F64(value) => {
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::Bool(value) => {
+            let _ = write!(writer, "{value:?}");
+        }
+        RawValue::Str {
+            start,
+            end,
+            truncated,
+        } => {
+            let slice = &text[usize::from(start)..usize::from(end)];
+            let _ = write!(writer, "{slice:?}");
+            if truncated {
+                writer.truncated = true;
+            }
+        }
+        RawValue::Debug {
+            start,
+            end,
+            truncated,
+        } => {
+            let slice = &text[usize::from(start)..usize::from(end)];
+            let _ = writer.write_str(slice);
+            if truncated {
+                writer.truncated = true;
+            }
+        }
+    }
+}
+
 fn format_body(
     entry: &Entry,
     info: &ThreadInfo,
@@ -636,58 +796,15 @@ fn format_body(
         id = info.id,
         name = info.name.as_deref(),
     );
-    for (name, fields) in entry.spans.as_slice() {
+    for (name, fields) in entry.spans.iter() {
         let _ = write!(writer, " {name}{{{fields}}}");
+    }
+    if let Some(probe) = entry.static_probe {
+        let _ = write!(writer, " probe={probe:?}");
     }
     let text = entry.text.as_str();
     for field in entry.fields.iter() {
-        let _ = writer.write_str(" ");
-        if field.name != "message" {
-            let _ = writer.write_str(field.name);
-            let _ = writer.write_str("=");
-        }
-        match field.value {
-            RawValue::U64(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::I64(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::U128(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::I128(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::F64(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::Bool(value) => {
-                let _ = write!(writer, "{value:?}");
-            }
-            RawValue::Str {
-                start,
-                end,
-                truncated,
-            } => {
-                let slice = &text[usize::from(start)..usize::from(end)];
-                let _ = write!(writer, "{slice:?}");
-                if truncated {
-                    writer.truncated = true;
-                }
-            }
-            RawValue::Debug {
-                start,
-                end,
-                truncated,
-            } => {
-                let slice = &text[usize::from(start)..usize::from(end)];
-                let _ = writer.write_str(slice);
-                if truncated {
-                    writer.truncated = true;
-                }
-            }
-        }
+        format_field(&mut writer, field, text);
     }
     writer.finish()
 }
@@ -767,6 +884,28 @@ struct SpanFields {
     key: KeyHasher,
 }
 
+fn capture_into<S>(
+    event: &Event<'_>,
+    ctx: &Context<'_, S>,
+    lane: Lane,
+    meta: &'static Metadata<'static>,
+    header_key: u64,
+    scratch: &mut CapturedEvent,
+) where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    scratch.reset(lane, meta, header_key);
+    if let Some(scope) = ctx.event_scope(event) {
+        for span in scope.from_root() {
+            let extensions = span.extensions();
+            if let Some(fields) = extensions.get::<SpanFields>() {
+                scratch.push_span(span.name(), Arc::clone(&fields.cached), fields.key.finish());
+            }
+        }
+    }
+    event.record(&mut RawFieldVisitor(scratch));
+}
+
 impl<S> Layer<S> for RingLayer
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
@@ -810,21 +949,15 @@ where
         let at_ns = self.started.elapsed().as_nanos();
         let _ = THREAD_RECORDER.try_with(|recorder| {
             let thread_lane = recorder.lane(lane);
-            let mut captured = CapturedEvent::new(meta, thread_lane.info.header_key);
-            if let Some(scope) = ctx.event_scope(event) {
-                for span in scope.from_root() {
-                    let extensions = span.extensions();
-                    if let Some(fields) = extensions.get::<SpanFields>() {
-                        captured.push_span(
-                            span.name(),
-                            Arc::clone(&fields.cached),
-                            fields.key.finish(),
-                        );
-                    }
-                }
+            let header_key = thread_lane.info.header_key;
+            if let Ok(mut scratch) = recorder.scratch.try_borrow_mut() {
+                capture_into(event, &ctx, lane, meta, header_key, &mut scratch);
+                lock(&thread_lane.ring).record(&scratch, at_ns);
+            } else {
+                let mut scratch = CapturedEvent::empty();
+                capture_into(event, &ctx, lane, meta, header_key, &mut scratch);
+                lock(&thread_lane.ring).record(&scratch, at_ns);
             }
-            event.record(&mut RawFieldVisitor(&mut captured));
-            lock(&thread_lane.ring).record(captured, at_ns);
         });
     }
 }
@@ -832,14 +965,15 @@ where
 struct RawFieldVisitor<'a>(&'a mut CapturedEvent);
 
 impl RawFieldVisitor<'_> {
+    #[inline]
     fn should_hash(field: &Field) -> bool {
-        !consts::FOLD_COUNTERS.contains(&field.name())
+        let name = field.name();
+        name != "seq" && name != "thread_seq"
     }
 
+    #[inline]
     fn hash_field_header(&mut self, field: &Field, tag: u8) {
-        self.0.key.write(field.name().as_bytes());
-        self.0.key.write_u8(0xff);
-        self.0.key.write_u8(tag);
+        self.0.key.write_field_header(field.name(), tag);
     }
 }
 
@@ -873,7 +1007,10 @@ impl Visit for RawFieldVisitor<'_> {
             self.hash_field_header(field, consts::TAG_I128);
             self.0.key.write_i128(value);
         }
-        self.0.push_field(field.name(), RawValue::I128(value));
+        self.0.push_field(
+            field.name(),
+            RawValue::I128(encode_u128(value.cast_unsigned())),
+        );
     }
 
     fn record_u128(&mut self, field: &Field, value: u128) {
@@ -881,7 +1018,8 @@ impl Visit for RawFieldVisitor<'_> {
             self.hash_field_header(field, consts::TAG_U128);
             self.0.key.write_u128(value);
         }
-        self.0.push_field(field.name(), RawValue::U128(value));
+        self.0
+            .push_field(field.name(), RawValue::U128(encode_u128(value)));
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
@@ -1010,11 +1148,37 @@ mod tests {
     };
 
     use super::{
-        CapturedEvent, LineWriter, RawFieldVisitor, Ring, ThreadInfo, clamp, classify,
-        consts::{DEDUP_WINDOW, FOLD_COUNTERS, MAX_EVENT_BYTES, MAX_EVENTS},
+        CapturedEvent, Entry, LineWriter, RawFieldVisitor, Ring, ThreadInfo, clamp, classify,
+        consts::{DEDUP_WINDOW, MAX_EVENT_BYTES, MAX_EVENTS, RING_MASK},
         format_body, format_entry, layer, lock, probes_tail, tail,
     };
     use crate::kithara;
+
+    const FOLD_COUNTERS: &[&str] = &["seq", "thread_seq"];
+
+    impl CapturedEvent {
+        fn new(meta: &'static tracing::Metadata<'static>, thread_header_key: u64) -> Self {
+            let mut scratch = Self::empty();
+            scratch.reset_for_meta(meta, thread_header_key, None);
+            scratch
+        }
+    }
+
+    impl Ring {
+        fn entry(&self, index: usize) -> &Entry {
+            let phys = (self.head + index) & RING_MASK;
+            &self.slots[phys]
+        }
+
+        fn entry_mut(&mut self, index: usize) -> &mut Entry {
+            let phys = (self.head + index) & RING_MASK;
+            &mut self.slots[phys]
+        }
+
+        fn back(&self) -> Option<&Entry> {
+            self.len.checked_sub(1).map(|idx| self.entry(idx))
+        }
+    }
 
     /// The rings are process-global and the capacity tests flood them, so a
     /// concurrent marker lookup would find its entry evicted. Each test holds
@@ -1464,19 +1628,19 @@ mod tests {
                 ending,
             };
             RawFieldVisitor(&mut captured).record_debug(&field, &value);
-            ring.record(captured, index as u128);
+            ring.record(&captured, index as u128);
         }
         assert_eq!(calls.get(), 3);
-        assert_eq!(ring.entries.len(), 2);
-        assert_eq!(ring.entries[0].repeats, 2);
-        assert_eq!((ring.entries[0].first_ns, ring.entries[0].last_ns), (0, 1));
-        assert_eq!(ring.entries[1].repeats, 1);
+        assert_eq!(ring.len, 2);
+        assert_eq!(ring.entry(0).repeats, 2);
+        assert_eq!((ring.entry(0).first_ns, ring.entry(0).last_ns), (0, 1));
+        assert_eq!(ring.entry(1).repeats, 1);
         assert_eq!(
-            format_body(&ring.entries[0], &info).as_str(),
-            format_body(&ring.entries[1], &info).as_str()
+            format_body(ring.entry(0), &info).as_str(),
+            format_body(ring.entry(1), &info).as_str()
         );
-        assert!(format_body(&ring.entries[0], &info).ends_with('\u{2026}'));
-        assert_ne!(ring.entries[0].key, ring.entries[1].key);
+        assert!(format_body(ring.entry(0), &info).ends_with('\u{2026}'));
+        assert_ne!(ring.entry(0).key, ring.entry(1).key);
     }
 
     #[kithara::test]
@@ -1505,7 +1669,7 @@ mod tests {
         visitor.record_debug(&fields.field("payload").unwrap(), &PartialDebug(&calls));
         visitor.record_bool(&fields.field("ready").unwrap(), true);
         let key = captured.key.finish();
-        let entry = captured.into_entry(key, 0, 0);
+        let entry = Entry::from_captured(&captured, key, 0, 0);
         let body = format_body(&entry, &info);
         assert_eq!(calls.get(), 1);
         assert!(body.ends_with(" payload=partial ready=true"), "{body}");
@@ -1531,32 +1695,29 @@ mod tests {
 
         for intervening in [15u64, 16] {
             let mut ring = Ring::default();
-            ring.record(make(0, 100), 17);
+            ring.record(&make(0, 100), 17);
             for tag in 1..=intervening {
-                ring.record(make(tag, 0), 23);
+                ring.record(&make(tag, 0), 23);
             }
-            ring.record(make(0, 200), 7);
-            assert!(format_body(&ring.entries[0], &info).contains("seq=100"));
+            ring.record(&make(0, 200), 7);
+            assert!(format_body(ring.entry(0), &info).contains("seq=100"));
             if intervening == 15 {
-                assert_eq!(ring.entries.len(), 16);
-                assert_eq!(ring.entries[0].repeats, 2);
-                assert_eq!((ring.entries[0].first_ns, ring.entries[0].last_ns), (7, 17));
+                assert_eq!(ring.len, 16);
+                assert_eq!(ring.entry(0).repeats, 2);
+                assert_eq!((ring.entry(0).first_ns, ring.entry(0).last_ns), (7, 17));
             } else {
-                assert_eq!(ring.entries.len(), 18);
-                assert_eq!(ring.entries[0].repeats, 1);
-                assert_eq!(
-                    (ring.entries[0].first_ns, ring.entries[0].last_ns),
-                    (17, 17)
-                );
-                assert!(format_body(ring.entries.back().unwrap(), &info).contains("seq=200"));
+                assert_eq!(ring.len, 18);
+                assert_eq!(ring.entry(0).repeats, 1);
+                assert_eq!((ring.entry(0).first_ns, ring.entry(0).last_ns), (17, 17));
+                assert!(format_body(ring.back().unwrap(), &info).contains("seq=200"));
             }
         }
 
         let mut ring = Ring::default();
-        ring.record(make(7, 1), 17);
-        ring.entries[0].repeats = u32::MAX;
-        ring.record(make(7, 2), 31);
-        let formatted = format_entry(&ring.entries[0], &info);
+        ring.record(&make(7, 1), 17);
+        ring.entry_mut(0).repeats = u32::MAX;
+        ring.record(&make(7, 2), 31);
+        let formatted = format_entry(ring.entry(0), &info);
         assert!(formatted.starts_with(&format!("mono_ns={:039}..{:039} ", 17, 31)));
         assert!(formatted.ends_with(&format!(" (x{})", u32::MAX)));
     }
@@ -1575,10 +1736,10 @@ mod tests {
         for idx in 0..=MAX_EVENTS as u64 {
             let mut captured = CapturedEvent::new(meta, info.header_key);
             RawFieldVisitor(&mut captured).record_u64(&field, idx);
-            ring.record(captured, u128::from(idx));
+            ring.record(&captured, u128::from(idx));
         }
-        assert_eq!(ring.entries.len(), MAX_EVENTS);
-        for (index, entry) in ring.entries.iter().enumerate() {
+        assert_eq!(ring.len, MAX_EVENTS);
+        for (index, entry) in ring.iter().enumerate() {
             let expected = (index + 1) as u64;
             assert!(format_body(entry, &info).contains(&format!("idx={expected}")));
             assert_eq!(entry.repeats, 1);
@@ -1603,9 +1764,9 @@ mod tests {
         for at_ns in [17u128, 31, 23] {
             let mut captured = CapturedEvent::new(meta, info.header_key);
             RawFieldVisitor(&mut captured).record_u64(&field, 7);
-            ring.record(captured, at_ns);
+            ring.record(&captured, at_ns);
         }
-        let formatted = format_entry(&ring.entries[0], &info);
+        let formatted = format_entry(ring.entry(0), &info);
         assert!(formatted.starts_with(&format!("mono_ns={:039}..{:039} ", 17, 31)));
         assert!(formatted.ends_with(" tag=7 (x3)"), "{formatted}");
     }
