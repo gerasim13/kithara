@@ -6,7 +6,7 @@ import RxSwift
 
 @MainActor
 final class AVQueuePlayerAdapter: AudioPlayerProtocol {
-    private let native = AVQueuePlayer()
+    private let native: AVQueuePlayer
     private var known: [ObjectIdentifier: AVAudioItem] = [:]
     // AVQueuePlayer cannot hold unselected occurrences before its current item.
     private var preceding: [AVAudioItem] = []
@@ -35,7 +35,8 @@ final class AVQueuePlayerAdapter: AudioPlayerProtocol {
     }
     var rxError: Observable<PlayerFailure> { failures.eraseToAnyPublisher().demoObservable() }
 
-    init() {
+    init(player: AVQueuePlayer) {
+        native = player
         native.actionAtItemEnd = .advance
         observations = [
             native.observe(\.currentItem, options: [.initial, .new]) { [weak self] _, _ in
@@ -166,9 +167,9 @@ final class AVQueuePlayerAdapter: AudioPlayerProtocol {
     func updatePeakBitrate(wifi: Double, cellular: Double) {
         peakBitrate = max(0, wifi)
         expensiveBitrate = max(0, cellular)
-        for item in native.items() {
-            item.preferredPeakBitRate = peakBitrate
-            item.preferredPeakBitRateForExpensiveNetworks = expensiveBitrate
+        for item in known.values {
+            item.native.preferredPeakBitRate = peakBitrate
+            item.native.preferredPeakBitRateForExpensiveNetworks = expensiveBitrate
         }
     }
     func setupNetwork(authToken: String) {

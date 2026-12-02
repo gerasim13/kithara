@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 @testable import KitharaDemo
 import Combine
 import Foundation
@@ -11,6 +12,7 @@ extension IntegrationRegressionsIOS {
     @Test("Invalid replacement ordinals throw without changing the queue", arguments: [-1, Int(UInt32.max) + 1])
     func invalidReplacementOrdinalThrows(index: Int) throws {
         let player = KitharaPlayer()
+        player.isMuted = true
         defer { player.stop() }
         let item = KitharaPlayerItem(url: "https://example.test/unused.mp3")
         #expect(throws: KitharaError.self) { try player.replaceItem(at: index, with: item) }
@@ -20,7 +22,7 @@ extension IntegrationRegressionsIOS {
     @MainActor
     @Test("AV retains queued predecessors until play and preserves their order")
     func avPredecessorsDoNotAnnounceEndAndPlayInOrder() async throws {
-        let player = AVQueuePlayerAdapter()
+        let player = contractAVPlayer()
         defer { player.stop() }
         let url = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3")
         let items = (1...4).map { contractItem(.avPlayer, url: url, uuid: Int64($0)) }
@@ -42,6 +44,21 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
+    @Test("AV bitrate ceilings reach current and queued predecessors")
+    func avBitrateCeilingsReachPrecedingItems() throws {
+        let player = contractAVPlayer()
+        defer { player.stop() }
+        let url = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3")
+        let items = (1...2).map { AVAudioItem(url: url, audioId: 42, uuid: Int64($0)) }
+        for item in items { player.insert(item, after: nil) }
+        player.updatePeakBitrate(wifi: 96_000, cellular: 48_000)
+        for item in items {
+            #expect(item.native.preferredPeakBitRate == 96_000)
+            #expect(item.native.preferredPeakBitRateForExpensiveNetworks == 48_000)
+        }
+    }
+
+    @MainActor
     @Test("A live item publishes current on readiness without a duration")
     func liveReadinessPublishesCurrentWithoutDuration() async throws {
         let url = try await TestServerFixture.pacedHlsMasterURL(live: true).absoluteString
@@ -49,7 +66,9 @@ extension IntegrationRegressionsIOS {
             abrMode: nil, beatGrid: nil, audioId: 901, headers: nil, uuidI64: 901, url: url,
             isLiveStream: true, preferredPeakBitrate: 0, preferredPeakBitrateExpensive: 0
         ))))
-        let player = KitharaAudioPlayer(player: KitharaPlayer())
+        let native = KitharaPlayer()
+        native.isMuted = true
+        let player = KitharaAudioPlayer(player: native)
         defer { player.stop() }
         let facts = ContractFacts()
         let bag = DisposeBag()
@@ -190,26 +209,46 @@ extension IntegrationRegressionsIOS {
     @Test("Both adapters report a buffer stall after established playback", arguments: DemoBackend.allCases)
     func audioPlayerStallContract(backend: DemoBackend) async throws {
         try await TestServerFixture.withRestoredNetwork {
-            let source = try await TestServerFixture.pacedHlsMasterURL()
-            let player = contractPlayer(backend)
+            let fixture = try await TestServerFixture.gatedHlsFixture()
+            let apple: AVQueuePlayer? = backend == .avPlayer ? AVQueuePlayer() : nil
+            apple?.isMuted = true
+            let player: any AudioPlayerProtocol
+            if let apple { player = AVQueuePlayerAdapter(player: apple) }
+            else { player = contractPlayer(backend) }
             defer { player.stop() }
-            let item = contractItem(backend, url: source, uuid: 40)
+            let item = contractItem(backend, url: fixture.url, uuid: 40)
             let facts = ContractFacts()
             let bag = DisposeBag()
+            player.rxRate.observe(on: MainScheduler.instance).subscribe(onNext: { facts.rate = $0 }).disposed(by: bag)
+            player.rxError.observe(on: MainScheduler.instance).subscribe(onNext: { facts.failure = $0 }).disposed(by: bag)
+            item.rxReadyToPlay.observe(on: MainScheduler.instance).subscribe(onNext: { facts.ready += 1 }).disposed(by: bag)
+            item.rxBufferLoadedRanges.observe(on: MainScheduler.instance).subscribe(onNext: { facts.ranges = $0 }).disposed(by: bag)
             player.insert(item, after: nil)
             player.play()
-            try #require(await contractFact { player.currentTime > 0.1 }, "the track played before starving")
+            try #require(await contractFact { player.currentTime > 0.1 }, "playback precondition: ready=\(facts.ready), ranges=\(facts.ranges), duration=\(item.durationSec), error=\(facts.failure?.message ?? "none")")
+            // Exhaust the available prefix before AV expires its held segment request.
+            player.seek(to: 9, tolerance: 0) { facts.seekSucceeded = $0; facts.completions += 1 }
+            try #require(await contractFact { facts.completions == 1 && facts.seekSucceeded }, "seek: completions=\(facts.completions), succeeded=\(facts.seekSucceeded), time=\(player.currentTime)")
+            player.play()
+            try #require(await contractFact { player.currentTime > 9.1 })
             let observation = item.eventPublisher.receive(on: DispatchQueue.main).sink { event in
                 if case .underrunStarted(let position) = event { facts.underruns.append(position) }
             }
             defer { observation.cancel() }
             item.rxDidStall.observe(on: MainScheduler.instance).subscribe(onNext: { facts.stalled += 1 }).disposed(by: bag)
-            try await TestServerFixture.setNetwork(.unavailable)
+            #expect(!fixture.withheld.isEmpty)
             let notified = await contractFact { facts.stalled > 0 && (backend == .avPlayer || !facts.underruns.isEmpty) }
             try #require(notified, "stall notifications: \(facts.stalled), native starts: \(facts.underruns), time: \(player.currentTime)")
             let stalledAt = player.currentTime
-            try await TestServerFixture.setNetwork(.online)
-            try #require(await contractFact { player.currentTime > stalledAt + 0.1 }, "playback recovered from the observed stall")
+            var pending = 0
+            var requested = 0
+            for handle in fixture.withheld {
+                pending += try await TestServerFixture.pending(handle)
+                requested += try await TestServerFixture.requested(handle)
+            }
+            try #require(pending > 0, "withheld media: pending=\(pending), requested=\(requested), ready=\(facts.ready), ranges=\(facts.ranges), rate=\(facts.rate)")
+            for handle in fixture.withheld { try await TestServerFixture.release(handle) }
+            try #require(await contractFact { player.currentTime > stalledAt + 0.1 }, "recovery: current=\(player.currentTime), stalled=\(stalledAt), rate=\(facts.rate), ready=\(facts.ready), ranges=\(facts.ranges), error=\(facts.failure?.message ?? "none"), av=\(String(describing: apple?.timeControlStatus)), wait=\(String(describing: apple?.reasonForWaitingToPlay)), item=\(String(describing: apple?.currentItem?.status))")
             #expect(facts.stalled == 1, "one starvation produces one public stall")
             if backend == .kithara { #expect(facts.underruns.count == 1) }
             #expect(player.currentAudioItem?.uuid == item.uuid)
@@ -236,6 +275,7 @@ extension IntegrationRegressionsIOS {
     @Test("Default Next cuts and explicit Crossfade fades while SYNC is off")
     func nextTransitionIsExplicitAndIndependentOfSync() async throws {
         let player = KitharaPlayer(config: .init(store: AssetStore(), crossfadeSettings: try CrossfadeSettings(duration: 0.5)))
+        player.isMuted = true
         defer { player.stop() }
         let source = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3").absoluteString
         let items = (101...103).map { KitharaPlayerItem(url: source, audioId: $0, uuid: Int64($0)) }
@@ -262,9 +302,9 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
-    @Test("Rapid backend changes retain the confirmed seekable position")
-    func backendSwitchingPreservesTheConfirmedSeekablePosition() async throws {
-        let (model, tracks) = try makeCombineModel()
+    @Test("Rapid backend changes retain the confirmed seekable position", arguments: DemoBinding.allCases)
+    func backendSwitchingPreservesTheConfirmedSeekablePosition(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding)
         defer { model.stop() }
         let (first, second) = (tracks[0], tracks[1])
         model.togglePlayPause()
@@ -281,9 +321,40 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
-    @Test("Outgoing retirement does not depend on SYNC/current callback order", arguments: [true, false])
-    func handoverObservationsRetireOutgoingInEitherOrder(observationFirst: Bool) async throws {
-        let (model, tracks) = try makeCombineModel()
+    @Test("Switching the last or empty window preserves controls and removal", arguments: DemoBinding.allCases)
+    func switchingLastAndEmptyWindowPreservesControls(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding)
+        defer { model.stop() }
+        model.setRate(1.25)
+        model.volume = 0.4
+        model.commitVolume()
+        model.selectTrack(tracks[1].id)
+        try #require(await contractFact { model.currentTime > 0.1 && model.canSeek })
+        model.player.pause()
+        try #require(await contractFact { !model.isPlaying })
+        model.setBackend(.avPlayer)
+        try #require(await contractFact { model.canSeek && model.currentTrackId == tracks[1].id })
+        #expect(!model.isPlaying)
+        #expect(model.player.playingRate == 1.25)
+        #expect(model.volume == 0.4)
+        #expect(model.player.volume == 0)
+        model.playNext()
+        #expect(model.player.currentAudioItem?.uuid == tracks[1].id)
+        #expect(model.player.items().map(\.uuid) == [tracks[1].id])
+        model.removeTrack(tracks[1].id)
+        try #require(await contractFact { model.player.currentAudioItem?.uuid == tracks[0].id })
+        model.removeTrack(tracks[0].id)
+        model.setBackend(.kithara)
+        #expect(model.playlist.isEmpty)
+        #expect(model.player.items().isEmpty)
+        #expect(model.currentTrackId == nil)
+        #expect(!model.isPlaying)
+    }
+
+    @MainActor
+    @Test("Outgoing retirement does not depend on SYNC/current callback order", arguments: DemoBinding.allCases, [true, false])
+    func handoverObservationsRetireOutgoingInEitherOrder(binding: DemoBinding, observationFirst: Bool) async throws {
+        let (model, tracks) = try makeModel(binding: binding)
         defer { model.stop() }
         let (first, second) = (tracks[0], tracks[1])
         model.togglePlayPause()
@@ -309,9 +380,9 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
-    @Test("Ready before duration retains the pending restore position")
-    func readyBeforeDurationRetainsThePendingRestore() async throws {
-        let (model, tracks) = try makeCombineModel(tracks: 1)
+    @Test("Ready before duration retains the pending restore position", arguments: DemoBinding.allCases)
+    func readyBeforeDurationRetainsThePendingRestore(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding, tracks: 1)
         defer { model.stop() }
         let first = tracks[0]
         model.togglePlayPause()
@@ -332,9 +403,9 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
-    @Test("Backend switching preserves occurrences and ignores a retired seek")
-    func switchingDemoBackendRetiresOldCallbacks() async throws {
-        let (model, tracks) = try makeCombineModel()
+    @Test("Backend switching preserves occurrences and ignores a retired seek", arguments: DemoBinding.allCases)
+    func switchingDemoBackendRetiresOldCallbacks(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding)
         defer { model.stop() }
         let (first, second) = (tracks[0], tracks[1])
         model.togglePlayPause()
@@ -356,9 +427,13 @@ extension IntegrationRegressionsIOS {
     }
 }
 
+enum DemoBinding: CaseIterable { case combine, rx }
+
 @MainActor
-private func makeCombineModel(tracks count: Int = 2) throws -> (PlayerViewModelCombine, [PlaylistEntry]) {
-    let model = PlayerViewModelCombine(loadPlaylist: false)
+private func makeModel(binding: DemoBinding, tracks count: Int = 2) throws -> (PlayerViewModelBase, [PlaylistEntry]) {
+    let model: PlayerViewModelBase = binding == .combine ? PlayerViewModelCombine(loadPlaylist: false) : PlayerViewModelRx(loadPlaylist: false)
+    model.toggleMute()
+    model.kithara?.isMuted = true
     let url = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3").absoluteString
     let tracks = try (0..<count).map { _ in try #require(model.appendTrack(url: url, autoPlay: false)) }
     model.setSync(false)
@@ -368,9 +443,19 @@ private func makeCombineModel(tracks count: Int = 2) throws -> (PlayerViewModelC
 @MainActor
 private func contractPlayer(_ backend: DemoBackend) -> any AudioPlayerProtocol {
     switch backend {
-    case .kithara: return KitharaAudioPlayer(player: KitharaPlayer(config: .init(store: AssetStore())))
-    case .avPlayer: return AVQueuePlayerAdapter()
+    case .kithara:
+        let native = KitharaPlayer(config: .init(store: AssetStore()))
+        native.isMuted = true
+        return KitharaAudioPlayer(player: native)
+    case .avPlayer: return contractAVPlayer()
     }
+}
+
+@MainActor
+private func contractAVPlayer() -> AVQueuePlayerAdapter {
+    let native = AVQueuePlayer()
+    native.isMuted = true
+    return AVQueuePlayerAdapter(player: native)
 }
 
 @MainActor

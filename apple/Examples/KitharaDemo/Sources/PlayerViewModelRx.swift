@@ -1,4 +1,3 @@
-#if KITHARA_RX
 import Foundation
 import Kithara
 import RxSwift
@@ -27,4 +26,3 @@ final class PlayerViewModelRx: PlayerViewModelBase {
     override func unsubscribeItem(_ id: Int64) { itemBags[id] = nil }
     override func clearBindings() { bag = DisposeBag(); itemBags.removeAll() }
 }
-#endif

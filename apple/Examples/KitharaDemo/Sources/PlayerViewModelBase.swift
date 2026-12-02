@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Combine
 import Foundation
 import Kithara
@@ -71,7 +72,11 @@ class PlayerViewModelBase: ObservableObject {
             let processor = ClosureKeyProcessor { key, _ in Cipher(key: cipherKey + salt).decrypt(key) }
             return KitharaPlayer.KeyRule(processor: processor, domains: provider.domains, headers: provider.headers, queryParams: nil, salt: salt)
         }
-        return KitharaPlayer(config: .init(keyRules: rules, store: AssetStore(root: defaultCacheDir)))
+        let layouts = AssetLayoutRegistry()
+        layouts.register(AssetLayouts.queryIdentity(rules: [
+            CacheIdentityRule(domains: ["cdn-edge.zvq.me"], queryParameters: ["id"]),
+        ]), for: .file)
+        return KitharaPlayer(config: .init(keyRules: rules, store: AssetStore(root: defaultCacheDir, layouts: layouts)))
     }
 
     static var defaultCacheDir: String? {
@@ -177,7 +182,7 @@ class PlayerViewModelBase: ObservableObject {
         clearBindings()
         player.stop()
         backend = value
-        player = value == .kithara ? KitharaAudioPlayer(player: Self.makePlayer()) : AVQueuePlayerAdapter()
+        player = value == .kithara ? KitharaAudioPlayer(player: Self.makePlayer()) : AVQueuePlayerAdapter(player: AVQueuePlayer())
         appliedTempo = nil
         synchronization = nil
         outgoingTrackId = nil
