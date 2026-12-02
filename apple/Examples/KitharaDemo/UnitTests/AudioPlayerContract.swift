@@ -325,11 +325,12 @@ extension IntegrationRegressionsIOS {
     func switchingLastAndEmptyWindowPreservesControls(binding: DemoBinding) async throws {
         let (model, tracks) = try makeModel(binding: binding)
         defer { model.stop() }
-        model.setRate(1.25)
         model.volume = 0.4
         model.commitVolume()
         model.selectTrack(tracks[1].id)
         try #require(await contractFact { model.currentTime > 0.1 && model.canSeek })
+        model.setRate(1.25)
+        try #require(await contractFact { model.player.playingRate == 1.25 })
         model.player.pause()
         try #require(await contractFact { !model.isPlaying })
         model.setBackend(.avPlayer)
