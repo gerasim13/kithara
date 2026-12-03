@@ -39,9 +39,14 @@ targets:
         basedOnDependencyAnalysis: false
     sources:
       - Sources
+      - path: Resources/MixPlaylist
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Kithara
         product: Kithara
+      - package: Kithara
+        product: KitharaRx
     info:
       path: Sources/Info.plist
       properties:
@@ -80,9 +85,14 @@ targets:
         basedOnDependencyAnalysis: false
     sources:
       - Sources
+      - path: Resources/MixPlaylist
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Kithara
         product: Kithara
+      - package: Kithara
+        product: KitharaRx
     info:
       path: Sources/Info.plist
       properties:
@@ -116,6 +126,9 @@ targets:
         basedOnDependencyAnalysis: false
     sources:
       - Sources
+      - path: Resources/MixPlaylist
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: Kithara
         product: Kithara
