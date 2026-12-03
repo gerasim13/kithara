@@ -2,7 +2,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use kithara_bufpool::HasPool;
 use kithara_resampler::ResamplerBackend;
-#[cfg(apple_backend)]
+#[cfg(any(apple_backend, feature = "symphonia"))]
 use kithara_stream::AudioCodec;
 
 use super::{
@@ -12,13 +12,13 @@ use super::{
     },
     framing::AdtsFraming,
 };
-#[cfg(any(apple_backend, android_backend))]
+#[cfg(any(apple_backend, android_backend, feature = "symphonia"))]
 use crate::demuxer::TrackInfo;
 use crate::{
     DecodeError, DecodeResult, DecoderConfig, symphonia::SymphoniaDemuxer, traits::BoxedSource,
 };
 
-#[cfg(apple_backend)]
+#[cfg(any(apple_backend, feature = "symphonia"))]
 pub(in crate::factory) fn track_with_profile(
     track: &TrackInfo,
     codec: AudioCodec,
@@ -72,7 +72,7 @@ pub(in crate::factory) fn track_with_profile(
     Ok(track)
 }
 
-#[cfg(any(apple_backend, android_backend))]
+#[cfg(any(apple_backend, android_backend, feature = "symphonia"))]
 pub(in crate::factory) fn build_adts_decoder<B, S, C>(
     source: BoxedSource,
     mut config: DecoderConfig<B, S>,

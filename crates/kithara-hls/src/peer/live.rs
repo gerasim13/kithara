@@ -30,7 +30,7 @@ pub(crate) struct LiveRefresh<S>
 where
     S: HasPool<u8> + Send + Sync + 'static,
 {
-    loaders: Vec<VariantPlaylist<S>>,
+    loaders: Vec<(usize, VariantPlaylist<S>)>,
     master: ParsedMaster,
     keys: KeyStore<S>,
     pending: Option<JoinHandle<HlsResult<Vec<MediaPlaylist>>>>,
@@ -48,6 +48,14 @@ where
         media: &[MediaPlaylist],
     ) -> Option<Self> {
         let delay = Self::interval(media)?;
+        let loaders = loaders
+            .into_iter()
+            .zip(media)
+            .enumerate()
+            .filter_map(|(index, (loader, playlist))| {
+                (!playlist.has_end_list).then_some((index, loader))
+            })
+            .collect();
         Some(Self {
             loaders,
             master,
@@ -66,13 +74,13 @@ where
     }
 
     fn request(
-        loaders: Vec<VariantPlaylist<S>>,
+        loaders: Vec<(usize, VariantPlaylist<S>)>,
         keys: KeyStore<S>,
         delay: Duration,
     ) -> JoinHandle<HlsResult<Vec<MediaPlaylist>>> {
         spawn(async move {
             time::sleep(delay).await;
-            let media = try_join_all(loaders.iter().map(VariantPlaylist::refresh)).await?;
+            let media = try_join_all(loaders.iter().map(|(_, loader)| loader.refresh())).await?;
             keys.prefetch_aes128_keys(&media).await?;
             Ok(media)
         })
@@ -99,11 +107,11 @@ where
                 }
             })??,
         };
-        for (index, playlist) in media.iter().enumerate() {
+        for ((index, _), playlist) in self.loaders.iter().zip(&media) {
             let decrypt = resolve_variant_decrypt_contexts(&self.keys, playlist);
-            coord.variants[index].refresh_playlist(
+            coord.variants[*index].refresh_playlist(
                 playlist,
-                &self.master.variants[index],
+                &self.master.variants[*index],
                 &decrypt,
                 ctx,
                 reader,
@@ -113,6 +121,11 @@ where
             .playhead_write()
             .set_duration(coord.active().duration_if_complete());
         if let Some(delay) = Self::interval(&media) {
+            self.loaders = std::mem::take(&mut self.loaders)
+                .into_iter()
+                .zip(media)
+                .filter_map(|(loader, playlist)| (!playlist.has_end_list).then_some(loader))
+                .collect();
             self.pending = None;
             self.delay = delay;
             cx.waker().wake_by_ref();
