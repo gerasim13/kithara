@@ -5,6 +5,27 @@ import Testing
 @testable import KitharaDemo
 
 struct DemoPlaylistLoading {
+    @Test("Remote grid URLs remain remote and are not fetched during manifest loading")
+    func remoteGridURLStaysRemote() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let remote = "https://example.invalid/kithara/grids/42.json"
+        let track = ["id": "42", "title": "Track", "url": "https://example.invalid/audio/42.mp3", "grid": remote]
+        let manifest = directory.appendingPathComponent("playlist.json")
+        try JSONSerialization.data(withJSONObject: [track]).write(to: manifest)
+        let playlist = try DemoPlaylist.load(from: manifest)
+        let item = try #require(playlist.tracks.first)
+        #expect(try playlist.gridURL(for: item).absoluteString == remote)
+        guard case .url(let value, let format, let headers) = try playlist.gridSource(for: item) else {
+            Issue.record("Remote grid was not passed to the SDK URL source"); return
+        }
+        #expect(value == remote)
+        #expect(format == .beatGridJson)
+        #expect(headers.isEmpty)
+    }
+
     @Test("The installed bundle carries all 48 prepared recordings in the agreed order")
     func installedBundleContainsPreparedCatalog() throws {
         let playlist = try DemoPlaylist.load()
@@ -15,10 +36,15 @@ struct DemoPlaylistLoading {
         #expect(digest == "a71aa2a9ba73e3ec70f6310374993eabec19319fb2f9896d2cd3245dc155bb13")
         var bytes = 0
         for track in playlist.tracks {
-            let query = try #require(URLComponents(string: track.url)?.queryItems)
-            #expect(query.first(where: { $0.name == "id" })?.value == track.id)
-            let grid = try Data(contentsOf: playlist.gridURL(for: track))
-            #expect(playlist.gridURL(for: track).pathExtension == "json")
+            let audio = try #require(URL(string: track.url))
+            #expect(audio.scheme == "https")
+            #expect(audio.host == "media.silvercomet.top")
+            #expect(audio.deletingPathExtension().lastPathComponent == track.id)
+            let remoteGrid = try playlist.gridURL(for: track)
+            #expect(remoteGrid.scheme == "https")
+            #expect(remoteGrid.host == "media.silvercomet.top")
+            let grid = try Data(contentsOf: bundledGridURL(track.id))
+            #expect(try playlist.gridURL(for: track).pathExtension == "json")
             #expect(!grid.isEmpty)
             let document = try #require(JSONSerialization.jsonObject(with: grid) as? [String: Any])
             #expect(document["v"] as? Int == 1)
@@ -52,10 +78,10 @@ struct DemoPlaylistLoading {
         let playlist = try DemoPlaylist.load(from: relocated.appendingPathComponent("playlist.json"))
         #expect(playlist.tracks.map(\.id) == ["42", "42"])
         let entry = try #require(playlist.tracks.first)
-        #expect(playlist.gridURL(for: entry) == relocated.appendingPathComponent("grid.json"))
-        #expect(try Data(contentsOf: playlist.gridURL(for: entry)) == marker)
+        #expect(try playlist.gridURL(for: entry) == relocated.appendingPathComponent("grid.json"))
+        #expect(try Data(contentsOf: try playlist.gridURL(for: entry)) == marker)
 
-        try files.removeItem(at: playlist.gridURL(for: entry))
+        try files.removeItem(at: try playlist.gridURL(for: entry))
         do {
             _ = try DemoPlaylist.load(from: relocated.appendingPathComponent("playlist.json"))
             Issue.record("The loader accepted an absent document")
@@ -69,6 +95,31 @@ struct DemoPlaylistLoading {
 }
 
 extension IntegrationRegressionsIOS {
+    @MainActor
+    @Test("A remote catalog grid is fetched by the native SDK and playback advances")
+    func remoteCatalogGridFeedsNativePlayer() async throws {
+        let bundled = try DemoPlaylist.load()
+        let first = try #require(bundled.tracks.first)
+        let data = try Data(contentsOf: bundledGridURL(first.id))
+        let fixture = try await TestServerFixture.registerBehavior(.init(content: .bytes(data, contentType: nil), delivery: .gated(afterBytes: 0)))
+        let audio = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3").absoluteString
+        let track = DemoPlaylist.Track(id: first.id, title: first.title, url: audio, grid: fixture.childURL("grid.json").absoluteString)
+        let catalog = DemoPlaylist(tracks: [track], directory: bundled.directory)
+        let player = KitharaPlayer(config: .init(store: AssetStore()))
+        player.isMuted = true
+        defer { player.stop() }
+        try player.setSync(true)
+        try player.setKeyLock(true)
+        let item = KitharaPlayerItem(url: track.url, audioId: try #require(TrackId(track.id)), uuid: 1, beatGrid: try catalog.gridSource(for: track))
+        try player.append(item)
+        try await TestServerFixture.release(fixture)
+        player.play()
+        try #require(await contractFact {
+            player.currentTime > 0.1 && player.synchronization.tracks.contains { $0.uuid == 1 && ($0.status == .on || $0.status == .correcting) }
+        })
+        #expect(try await TestServerFixture.requested(fixture) > 0)
+    }
+
     @MainActor
     @Test("Audio preparation is not reported as a missing prepared grid")
     func audioPreparationDoesNotImplyGridLoading() {
@@ -90,7 +141,7 @@ extension IntegrationRegressionsIOS {
         let audio = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3").absoluteString
         for (index, track) in playlist.tracks.enumerated() {
             player.removeAllItems()
-            let item = KitharaPlayerItem(url: audio, audioId: try #require(TrackId(track.id)), uuid: Int64(index + 1), beatGrid: .file(path: playlist.gridURL(for: track).path, format: .beatGridJson))
+            let item = KitharaPlayerItem(url: audio, audioId: try #require(TrackId(track.id)), uuid: Int64(index + 1), beatGrid: .file(path: try bundledGridURL(track.id).path, format: .beatGridJson))
             try player.append(item)
             let prepared = await contractFact {
                 player.synchronization.tracks.contains { $0.uuid == item.uuid && ($0.status == .on || $0.status == .correcting) }
@@ -100,4 +151,8 @@ extension IntegrationRegressionsIOS {
         player.play()
         try #require(await contractFact { player.currentTime > 0.1 })
     }
+}
+
+private func bundledGridURL(_ id: String) throws -> URL {
+    try #require(Bundle.main.url(forResource: id, withExtension: "json", subdirectory: "MixPlaylist/Grids"))
 }

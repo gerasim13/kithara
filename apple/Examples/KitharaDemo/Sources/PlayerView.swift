@@ -82,7 +82,7 @@ struct PlayerView: View {
                 Button(action: model.playNext) { Image(systemName: "forward.end.fill") }
                     .accessibilityLabel("Next track")
                     .accessibilityIdentifier("nextTrackButton").disabled(model.currentTrackIndex + 1 >= model.playlist.count)
-                Button(action: model.stop) { Image(systemName: "stop.fill") }.accessibilityLabel("Stop and clear queue")
+                Button(action: model.stop) { Image(systemName: "stop.fill") }.accessibilityLabel("Stop")
             }
             .buttonStyle(.borderless)
             .controlSize(.large)

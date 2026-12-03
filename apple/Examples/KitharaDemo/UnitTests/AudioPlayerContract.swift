@@ -9,6 +9,42 @@ import Testing
 
 extension IntegrationRegressionsIOS {
     @MainActor
+    @Test("A repeated current-item event retains a selection that is still loading", arguments: DemoBinding.allCases)
+    func repeatedCurrentEventRetainsLoadingSelection(binding: DemoBinding) async throws {
+        let fixture = try await TestServerFixture.registerBehavior(.init(content: .signal(name: "signal_mp3_track_sine440_187s.mp3", shape: .tagged), delivery: .gated(afterBytes: 0)))
+        let (model, tracks) = try makeModel(binding: binding)
+        defer { model.stop() }
+        let selected = try #require(model.appendTrack(url: fixture.childURL("loading.mp3").absoluteString, autoPlay: false))
+        model.setCrossfadeEnabled(false)
+        model.togglePlayPause()
+        try #require(await contractFact { model.currentTime > 0.1 })
+        model.selectTrack(selected.id)
+        try #require(model.player.currentAudioItem?.uuid == tracks[0].id)
+        model.handlePlayerEvent(.currentItemChanged(itemId: tracks[0].audioId))
+        #expect(model.player.items().contains { $0.uuid == selected.id })
+        try await TestServerFixture.release(fixture)
+        try #require(await contractFact { model.currentTrackId == selected.id && model.currentTime > 0.1 })
+    }
+
+    @MainActor
+    @Test("Stop retains the demo catalog and selection, and Play restarts it", arguments: DemoBinding.allCases)
+    func stopRetainsDemoCatalog(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding)
+        defer { model.stop() }
+        let selected = tracks[1]
+        model.selectTrack(selected.id)
+        try #require(await contractFact { model.currentTrackId == selected.id && model.currentTime > 0.1 })
+        model.stop()
+        try #require(model.playlist.map(\.id) == tracks.map(\.id))
+        #expect(model.currentTrackId == selected.id)
+        #expect(!model.isPlaying)
+        #expect(model.currentTime == 0)
+        #expect(model.player.items().isEmpty)
+        model.togglePlayPause()
+        try #require(await contractFact { model.currentTrackId == selected.id && model.currentTime > 0.1 })
+    }
+
+    @MainActor
     @Test("Invalid replacement ordinals throw without changing the queue", arguments: [-1, Int(UInt32.max) + 1])
     func invalidReplacementOrdinalThrows(index: Int) throws {
         let player = KitharaPlayer()
@@ -342,7 +378,8 @@ extension IntegrationRegressionsIOS {
         try #require(await contractFact { model.outgoingTrackId == nil })
         model.setCrossfadeEnabled(false)
         model.selectTrack(tracks[0].id)
-        try #require(await contractFact { model.currentTrackId == tracks[0].id && model.currentTime > 0.1 })
+        let selected = await contractFact { model.currentTrackId == tracks[0].id && model.currentTime > 0.1 }
+        try #require(selected, "selected: \(String(describing: model.currentTrackId)), native: \(String(describing: model.player.currentAudioItem?.uuid)), time: \(model.currentTime), native time: \(model.player.currentTime), queue: \(model.player.items().map(\.uuid)), error: \(model.errorMessage ?? "none")")
         #expect(facts.crossfades == 1)
         #expect(model.crossfadeDuration == 0.5)
         #expect(!restored.synchronization.requested)

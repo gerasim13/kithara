@@ -1,4 +1,5 @@
 import Foundation
+import Kithara
 
 struct DemoPlaylist {
     struct Track: Decodable {
@@ -24,10 +25,10 @@ struct DemoPlaylist {
         let tracks = try JSONDecoder().decode([Track].self, from: Data(contentsOf: url))
         let playlist = DemoPlaylist(tracks: tracks, directory: url.deletingLastPathComponent())
         for track in playlist.tracks {
-            let path = playlist.gridURL(for: track).path
-            guard FileManager.default.fileExists(atPath: path) else {
+            let grid = try playlist.gridURL(for: track)
+            guard !grid.isFileURL || FileManager.default.fileExists(atPath: grid.path) else {
                 throw CocoaError(.fileNoSuchFile, userInfo: [
-                    NSFilePathErrorKey: path,
+                    NSFilePathErrorKey: grid.path,
                     NSLocalizedDescriptionKey: "Missing beat grid for track \(track.id).",
                 ])
             }
@@ -35,7 +36,18 @@ struct DemoPlaylist {
         return playlist
     }
 
-    func gridURL(for track: Track) -> URL {
-        directory.appendingPathComponent(track.grid)
+    func gridURL(for track: Track) throws -> URL {
+        guard !track.grid.isEmpty,
+              let value = URL(string: track.grid, relativeTo: directory)?.absoluteURL,
+              value.isFileURL || (["http", "https"].contains(value.scheme?.lowercased() ?? "") && value.host != nil) else {
+            throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "Invalid beat-grid URL for track \(track.id)."])
+        }
+        return value
+    }
+
+    func gridSource(for track: Track) throws -> BeatGridSource {
+        let url = try gridURL(for: track)
+        if url.isFileURL { return .file(path: url.path, format: .beatGridJson) }
+        return .url(url: url.absoluteString, format: .beatGridJson, headers: [:])
     }
 }

@@ -101,7 +101,7 @@ class PlayerViewModelBase: ObservableObject {
             let catalog = try DemoPlaylist.load()
             for track in catalog.tracks {
                 guard let audioId = TrackId(track.id) else { throw CocoaError(.coderReadCorrupt) }
-                playlist.append(PlaylistEntry(id: allocateOccurrence(), audioId: audioId, name: track.title, url: track.url, subtitle: nil, beatGrid: .file(path: catalog.gridURL(for: track).path, format: .beatGridJson)))
+                playlist.append(PlaylistEntry(id: allocateOccurrence(), audioId: audioId, name: track.title, url: track.url, subtitle: nil, beatGrid: try catalog.gridSource(for: track)))
             }
             if let first = playlist.first { openWindow(at: first.id, playing: false) }
         } catch { errorMessage = "Bundled playlist could not be loaded. \(error)" }
@@ -256,14 +256,16 @@ class PlayerViewModelBase: ObservableObject {
             }
         case .currentItemChanged:
             guard let item = player.currentAudioItem else { return }
+            let selectionChanged = currentTrackId != item.uuid
             currentTrackId = item.uuid
             duration = item.durationSec > 0 ? item.durationSec : nil
             discoveredVariants = variants[item.uuid] ?? []
             currentVariantLabel = nil
             abrIsAuto = true
             selectedVariantIndex = nil
-            retireOutgoingIfObserved()
-            prepareNext(prune: outgoingTrackId == nil)
+            if retireOutgoingIfObserved() || selectionChanged {
+                prepareNext(prune: outgoingTrackId == nil)
+            }
             if let currentTrackId { restorePositionIfPossible(for: currentTrackId) }
         case .synchronizationChanged(let value):
             synchronization = value
@@ -385,16 +387,23 @@ class PlayerViewModelBase: ObservableObject {
         else { openWindow(at: previous.id, playing: false) }
     }
     func advanceToNextItem() { playNext() }
-    func togglePlayPause() { isPlaying ? player.pause() : player.play() }
+    func togglePlayPause() {
+        if isPlaying { player.pause(); return }
+        if player.currentAudioItem == nil {
+            guard let selected = playlist.first(where: { $0.id == currentTrackId }) ?? playlist.first else { return }
+            openWindow(at: selected.id, playing: true)
+        } else { player.play() }
+    }
     func stop() {
         generation += 1
         clearBindings()
         player.stop()
-        playlist.removeAll()
-        currentTrackId = nil
+        currentTrackId = playlist.first(where: { $0.id == currentTrackId })?.id ?? playlist.first?.id
         currentTime = 0
-        duration = nil
+        duration = playlist.first(where: { $0.id == currentTrackId })?.duration
         isPlaying = false
+        isSeeking = false
+        errorMessage = nil
         restore = nil
         outgoingTrackId = nil
         synchronization = nil
