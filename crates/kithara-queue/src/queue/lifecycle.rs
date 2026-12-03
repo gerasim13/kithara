@@ -68,7 +68,7 @@ where
         if let Err(error) = self.next_target(
             Transition::None,
             AdvanceReason::InitialLoad,
-            false,
+            When::Next,
             self.config.should_autoplay,
             output,
             out,
@@ -151,6 +151,7 @@ where
         if let Some(replacement) = replacement.filter(|_| current || removal_seq.is_some()) {
             let entry = self.request_transition(
                 TransitionRequest {
+                    at: When::Next,
                     id: replacement,
                     transition: Transition::None,
                     reason: AdvanceReason::RemovedCurrent,
@@ -1306,6 +1307,7 @@ mod tests {
                 with_outbox(&mut queue, &mut rig, |queue, pass, out| {
                     queue.request_transition(
                         TransitionRequest {
+                            at: When::Next,
                             id,
                             transition: Transition::None,
                             reason: AdvanceReason::UserSelect,

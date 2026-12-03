@@ -43,11 +43,11 @@ struct LiveStreamTests {
         }
     }
 
-    @Test("silvercomet MP3 loads and reports duration")
-    func silvercometLoadsWithDuration() async throws {
+    @Test("Zvuk 27390231 MP3 loads and reports duration")
+    func zvuk27390231LoadsWithDuration() async throws {
         let player = KitharaPlayer()
         player.isMuted = true
-        let item = KitharaPlayerItem(url: "https://stream.silvercomet.top/track.mp3")
+        let item = KitharaPlayerItem(url: "https://cdn-edge.zvq.me/track/streamhq?id=27390231")
         _ = await item.load()
 
         var receivedDuration: Double?

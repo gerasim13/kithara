@@ -17,7 +17,10 @@ impl WasmInner {
     const MS_PER_SECOND: f64 = 1000.0;
 
     pub(crate) fn next(&self, transition: crate::types::FfiTransition) -> Result<(), FfiError> {
-        self.submit(QueueCommand::Next(transition.try_into()?))
+        self.submit(QueueCommand::Next {
+            transition: transition.try_into()?,
+            at: When::Next,
+        })
     }
 
     pub(crate) fn analyze(&self, id: TrackId) -> Result<(), FfiError> {

@@ -336,6 +336,7 @@ lanes = [
 ]
 
 [stress.not_stressed]
+affected-native-parity = "compiler artifact qualification under cargo test, admitted once per host through the manual CI binding"
 loom = "a loom model explores every interleaving in one run; a repeat replays the same search"
 ui = "its suites draw through a GPU adapter and the host's fonts, which a stress host does not promise"
 ui-perf = "frame-time measurements run one test at a time; under the campaign's thread count they measure contention"
@@ -1291,6 +1292,17 @@ runner.nextest.test_threads = 1
 runner.nextest.ignore_default_filter = true
 runner.nextest.filter = "binary(frame_perf_oracle) | binary(page_perf_oracle) | binary(ui_memory)"
 
+[test.lanes.affected-native-parity]
+default_backend = "none"
+default_flash = false
+undeclared_toggles = ["flash", "no-block", "load"]
+cargo.packages = ["xtask"]
+cargo.profile = "test-release"
+runner.cargo.name_filters = [
+  "affected::command::tests::native_configurations_match_stable_artifacts",
+]
+runner.cargo.no_capture = true
+
 [test.lanes.ui-doc]
 default_backend = "none"
 undeclared_toggles = ["flash", "load"]
@@ -1336,7 +1348,7 @@ cargo.profile = "test-release"
 runner.cargo.doc = true
 default_flash = false
 
-# The network tests a runner can reach: the public zvuk CDN and silvercomet.
+# The network tests a runner can reach: the Zvuk CDN and prepared catalogue HLS.
 # The CDN is auth-gated, so this lane only says something where
 # `KITHARA_DRM_PROD_*` are in the build environment; without them it fails on
 # the key request rather than on the code, which is why it is a lane of its own
@@ -4944,6 +4956,42 @@ kinds_github = ["nightly", "bench"]
 timeout_minutes = 120
 artifact = { name = "bench-results", path = "bench-results.txt\nbench-results/", when = "always" }
 
+[ext.ci.lanes.deep-affected-parity]
+semantics = { kind = "validation", acceptance = "native-exit", automatic_kinds = [
+] }
+cache_group = "linux"
+label = "native Cargo parity"
+os = "linux"
+tools = ["cargo", "just", "rustup", "kache", "python3"]
+program = "just"
+steps = [
+  { program = "rustup", args = [
+    "toolchain",
+    "list",
+  ], label = "Provisioned Rust pins" },
+  { args = [
+    "test",
+    "run",
+    "--lane=affected-native-parity",
+    "--",
+    "--ignored",
+    "--exact",
+  ], label = "Native graph and artifact parity", env = { CARGO_BUILD_JOBS = "2" } },
+  { program = "python3", args = [
+    "{root}/xtask/tests/fixtures/affected-replay.py",
+    "--repository",
+    "{root}",
+    "--output",
+    "{root}/.ci-artifacts/affected/replay",
+  ], label = "20-PR planner replay" },
+]
+role = "deep"
+kinds_gitlab = []
+kinds_github = ["nightly"]
+timeout_minutes = 180
+history = true
+artifact = { name = "affected-qualification", path = ".ci-artifacts/affected", when = "always" }
+
 [ext.ci.lanes.deep-bench-macos]
 semantics = { kind = "validation", acceptance = "native-exit", automatic_kinds = [
   "bench",
@@ -4976,8 +5024,30 @@ steps = [
   { args = [
     "test",
     "run",
+    "--profile=ci",
+    "--retries=0",
+  ], label = "cold fixture suite", env = { KITHARA_DRM_REQUIRE = "1", KITHARA_FIXTURE_CACHE = "{root}/.ci-artifacts/fixture-cold-cache", KITHARA_HANG_DUMP_DIR = "{root}/.ci-artifacts/hang" } },
+  { program = "sh", args = [
+    "-eu",
+    "-c",
+    'cp "$CARGO_TARGET_DIR/nextest/ci/junit.xml" "$1"',
+    "copy-junit",
+    "{root}/.ci-artifacts/fixture-cold/workspace.xml",
+  ], label = "retain cold workspace report" },
+  { args = [
+    "test",
+    "run",
     "--lane=network",
-  ], label = "live network suite", env = { KITHARA_DRM_REQUIRE = "1", KITHARA_HANG_DUMP_DIR = "{root}/.ci-artifacts/hang" } },
+    "--profile=ci",
+    "--retries=0",
+  ], label = "live network suite", env = { KITHARA_DRM_REQUIRE = "1", KITHARA_FIXTURE_CACHE = "{root}/.ci-artifacts/fixture-cold-cache", KITHARA_HANG_DUMP_DIR = "{root}/.ci-artifacts/hang" } },
+  { program = "sh", args = [
+    "-eu",
+    "-c",
+    'cp "$CARGO_TARGET_DIR/nextest/ci/junit.xml" "$1"',
+    "copy-junit",
+    "{root}/.ci-artifacts/fixture-cold/network.xml",
+  ], label = "retain cold network report" },
 ]
 role = "deep"
 kinds_gitlab = ["main"]

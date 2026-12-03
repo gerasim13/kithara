@@ -23,7 +23,12 @@ const JUST_LANE: &str = "just ci run ";
 /// How the Windows guest, which carries no `just`, runs one.
 const CARGO_LANE: &str = "cargo run --locked -p xtask -- ci run ";
 /// The tags of the Mac registrations that build.
-const MAC_BUILD_TAGS: [&str; 3] = ["kithara-macos", "kithara-macos-1", "kithara-macos-2"];
+const MAC_BUILD_TAGS: [&str; 4] = [
+    "kithara-macos",
+    "kithara-macos-1",
+    "kithara-macos-2",
+    "kithara-apple-device",
+];
 /// How a Linux pool job runs one: the command GitHub's `lane.yml` runs.
 const POOL_LANE: &str = "just ci lane ";
 /// The tag every Linux pool worker registers under.
@@ -80,6 +85,15 @@ impl GitlabConfig {
                 };
                 for line in script.iter().filter_map(Value::as_str) {
                     let line = line.trim();
+                    let line = if let Some(wrapped) = line.strip_prefix("/usr/bin/sandbox-exec -f ")
+                    {
+                        let Some((_, command)) = wrapped.split_once(' ') else {
+                            continue;
+                        };
+                        command
+                    } else {
+                        line
+                    };
                     let Some(lane) = INVOCATIONS
                         .iter()
                         .find_map(|invocation| line.strip_prefix(invocation))
@@ -1444,12 +1458,10 @@ fn every_lane_that_names_a_gitlab_pipeline_has_a_job_that_runs_it() {
     }
 }
 
-/// Both providers carry every lane. Under `KITHARA_CI_PROFILE=gitlab-only`
-/// GitLab takes the whole catalog, so a job here must admit every kind either
-/// provider's list names; a lane GitHub runs that no job here can take would
-/// stop running the day GitHub loses its runners.
+/// GitLab-only carries every lane with automatic kinds, including its manual
+/// review offers. Explicit-only qualification belongs to its provider binding.
 #[test]
-fn the_gitlab_only_profile_runs_every_kind_either_provider_names() {
+fn the_gitlab_only_profile_carries_lanes_with_automatic_kinds() {
     let root = workspace_root();
     let config = GitlabConfig::load(&root);
     let jobs = config.lane_jobs();
@@ -1461,7 +1473,12 @@ fn the_gitlab_only_profile_runs_every_kind_either_provider_names() {
             .filter_map(toml::Value::as_str)
             .map(str::to_owned)
             .collect();
-        if wanted.is_empty() {
+        let manual_only = lane
+            .get("semantics")
+            .and_then(|semantics| semantics.get("automatic_kinds"))
+            .and_then(toml::Value::as_array)
+            .is_some_and(Vec::is_empty);
+        if wanted.is_empty() || manual_only {
             continue;
         }
         let admitted: BTreeSet<String> = jobs
