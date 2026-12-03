@@ -8,6 +8,7 @@
 #[cfg(any(
     apple_backend,
     android_backend,
+    feature = "symphonia",
     all(test, feature = "android", feature = "symphonia")
 ))]
 mod adts;
@@ -21,13 +22,14 @@ mod probe;
 #[cfg(any(
     apple_backend,
     android_backend,
+    feature = "symphonia",
     all(test, feature = "android", feature = "symphonia")
 ))]
 mod reader;
 mod segment;
 #[cfg(feature = "symphonia")]
 mod software;
-#[cfg(apple_backend)]
+#[cfg(any(apple_backend, feature = "symphonia"))]
 mod transport;
 #[cfg(any(android_backend, all(test, feature = "android", feature = "symphonia")))]
 mod wave;

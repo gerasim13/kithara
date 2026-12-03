@@ -2,7 +2,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use kithara_bufpool::HasPool;
 use kithara_resampler::ResamplerBackend;
-#[cfg(apple_backend)]
+#[cfg(any(apple_backend, feature = "symphonia"))]
 use kithara_stream::AudioCodec;
 use symphonia_codec_aac::AdtsReader;
 use symphonia_core::{formats::FormatOptions, io::ReadBytes};
@@ -11,13 +11,13 @@ use super::{
     probe::{audio_specific_config, skip_id3_tags},
     reader::open_reader,
 };
-#[cfg(any(apple_backend, android_backend))]
+#[cfg(any(apple_backend, android_backend, feature = "symphonia"))]
 use crate::demuxer::TrackInfo;
 use crate::{
     DecodeError, DecodeResult, DecoderConfig, symphonia::SymphoniaDemuxer, traits::BoxedSource,
 };
 
-#[cfg(apple_backend)]
+#[cfg(any(apple_backend, feature = "symphonia"))]
 pub(super) fn track_with_profile(track: &TrackInfo, codec: AudioCodec) -> DecodeResult<TrackInfo> {
     let mut track = track.clone();
     let object_type = match codec {
@@ -68,7 +68,7 @@ pub(super) fn track_with_profile(track: &TrackInfo, codec: AudioCodec) -> Decode
     Ok(track)
 }
 
-#[cfg(any(apple_backend, android_backend))]
+#[cfg(any(apple_backend, android_backend, feature = "symphonia"))]
 pub(super) fn build_adts_decoder<B, S, C>(
     source: BoxedSource,
     mut config: DecoderConfig<B, S>,
