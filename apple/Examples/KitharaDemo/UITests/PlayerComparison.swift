@@ -23,8 +23,11 @@ final class PlayerComparison: XCTestCase {
         XCTAssertFalse(tempo.isEnabled)
         XCTAssertFalse(app.sliders["Crossfade duration"].isEnabled)
         tabs.buttons["Equalizer"].tap()
-        XCTAssertTrue(app.sliders.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.sliders.firstMatch.isEnabled)
+        let equalizer = app.sliders.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Equalizer ")
+        ).firstMatch
+        XCTAssertTrue(equalizer.waitForExistence(timeout: 5))
+        XCTAssertFalse(equalizer.isEnabled)
         tabs.buttons["Settings"].tap()
         backend.buttons["Kithara"].tap()
         XCTAssertTrue(app.switches["syncToggle"].isEnabled)
