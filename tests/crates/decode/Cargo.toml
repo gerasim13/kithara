@@ -26,7 +26,7 @@ kithara = { workspace = true, default-features = false, features = ["test", "usd
 kithara-integration-tests = { workspace = true, default-features = false, features = ["audio", "cochlea"] }
 kithara-test-dylib = { workspace = true }
 kithara-test-fixtures = { workspace = true, default-features = false, features = ["encoded", "packaged", "signal", "wav"] }
-kithara-test-utils = { workspace = true, features = ["test", "usdt", "hang", "mock", "temp-dir"] }
+kithara-test-utils = { workspace = true, features = ["test", "usdt", "hang", "mock", "temp-dir", "http-server"] }
 
 derive_more = { workspace = true }
 num-traits = { workspace = true }
