@@ -5,7 +5,7 @@ struct DemoPlaylist {
         let id: String
         let title: String
         let url: String
-        let analysis: String
+        let grid: String
     }
 
     let tracks: [Track]
@@ -24,7 +24,7 @@ struct DemoPlaylist {
         let tracks = try JSONDecoder().decode([Track].self, from: Data(contentsOf: url))
         let playlist = DemoPlaylist(tracks: tracks, directory: url.deletingLastPathComponent())
         for track in playlist.tracks {
-            let path = playlist.analysisURL(for: track).path
+            let path = playlist.gridURL(for: track).path
             guard FileManager.default.fileExists(atPath: path) else {
                 throw CocoaError(.fileNoSuchFile, userInfo: [
                     NSFilePathErrorKey: path,
@@ -35,7 +35,7 @@ struct DemoPlaylist {
         return playlist
     }
 
-    func analysisURL(for track: Track) -> URL {
-        directory.appendingPathComponent(track.analysis)
+    func gridURL(for track: Track) -> URL {
+        directory.appendingPathComponent(track.grid)
     }
 }

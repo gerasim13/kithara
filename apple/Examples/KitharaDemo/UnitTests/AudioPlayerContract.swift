@@ -302,6 +302,53 @@ extension IntegrationRegressionsIOS {
     }
 
     @MainActor
+    @Test("Playlist selection crossfades, and disabling retains the configured 32-second transition", arguments: DemoBinding.allCases)
+    func demoSelectionHonorsCrossfadeSwitch(binding: DemoBinding) async throws {
+        let (model, tracks) = try makeModel(binding: binding, tracks: 4)
+        defer { model.stop() }
+        model.setCrossfade(duration: 32, curve: .linear, depth: 0.6, pivot: 0.3)
+        let native = try #require(model.kithara)
+        #expect(model.crossfadeDuration == 32)
+        #expect(native.crossfadeSettings.duration == 32)
+        model.setCrossfadeEnabled(false)
+        try #require(await contractFact { native.crossfadeSettings.duration == 0 })
+        #expect(!model.canConfigureCrossfade)
+        #expect(model.crossfadeDuration == 32)
+        model.setBackend(.avPlayer)
+        model.setBackend(.kithara)
+        let restored = try #require(model.kithara)
+        #expect(restored.crossfadeSettings.duration == 0)
+        #expect(model.crossfadeDuration == 32)
+        #expect(model.crossfadeCurve == .linear)
+        #expect(model.crossfadeDepth == 0.6)
+        #expect(model.crossfadePivot == 0.3)
+        model.setCrossfadeEnabled(true)
+        #expect(model.canConfigureCrossfade)
+        #expect(restored.crossfadeSettings.duration == 32)
+        #expect(restored.crossfadeSettings.curve == .linear)
+        #expect(restored.crossfadeSettings.depth == 0.6)
+        #expect(restored.crossfadeSettings.position == 0.3)
+        model.setCrossfadeDuration(0.5)
+        model.setSync(false)
+        let facts = ContractFacts()
+        let observation = model.player.eventPublisher.sink { event in
+            if case .crossfadeStarted = event { facts.crossfades += 1 }
+        }
+        defer { observation.cancel() }
+        model.togglePlayPause()
+        try #require(await contractFact { model.currentTime > 0.1 })
+        model.selectTrack(tracks[2].id)
+        try #require(await contractFact { model.currentTrackId == tracks[2].id && facts.crossfades == 1 })
+        try #require(await contractFact { model.outgoingTrackId == nil })
+        model.setCrossfadeEnabled(false)
+        model.selectTrack(tracks[0].id)
+        try #require(await contractFact { model.currentTrackId == tracks[0].id && model.currentTime > 0.1 })
+        #expect(facts.crossfades == 1)
+        #expect(model.crossfadeDuration == 0.5)
+        #expect(!restored.synchronization.requested)
+    }
+
+    @MainActor
     @Test("Rapid backend changes retain the confirmed seekable position", arguments: DemoBinding.allCases)
     func backendSwitchingPreservesTheConfirmedSeekablePosition(binding: DemoBinding) async throws {
         let (model, tracks) = try makeModel(binding: binding)

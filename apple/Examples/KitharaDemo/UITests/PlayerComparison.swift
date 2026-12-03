@@ -3,6 +3,28 @@ import XCTest
 
 @MainActor
 final class PlayerComparison: XCTestCase {
+    func testCrossfadeSwitchDisablesAndRestoresTransitionControls() {
+        let app = XCUIApplication()
+        app.launch()
+        app.tabBars.buttons["Settings"].tap()
+        let toggle = app.switches["crossfadeToggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertTrue(toggle.isEnabled)
+        toggle.tap()
+        app.tabBars.buttons["Crossfade"].tap()
+        let duration = app.sliders["Crossfade duration"]
+        XCTAssertTrue(duration.waitForExistence(timeout: 5))
+        XCTAssertFalse(duration.isEnabled)
+        XCTAssertFalse(app.sliders["Mix tempo"].isEnabled)
+        XCTAssertFalse(app.sliders["Crossfade curve depth"].isEnabled)
+        XCTAssertFalse(app.sliders["Crossfade pivot"].isEnabled)
+        app.tabBars.buttons["Settings"].tap()
+        toggle.tap()
+        app.tabBars.buttons["Crossfade"].tap()
+        XCTAssertTrue(duration.isEnabled)
+        XCTAssertTrue(app.sliders["Mix tempo"].isEnabled)
+    }
+
     func testAVPlayerDisablesMixControlsAcrossFourTabs() {
         let app = XCUIApplication()
         app.launch()
@@ -15,6 +37,7 @@ final class PlayerComparison: XCTestCase {
         let backend = app.segmentedControls["backendPicker"]
         XCTAssertTrue(backend.waitForExistence(timeout: 5))
         backend.buttons["AVPlayer"].tap()
+        XCTAssertFalse(app.switches["crossfadeToggle"].isEnabled)
         XCTAssertFalse(app.switches["syncToggle"].isEnabled)
         XCTAssertFalse(app.switches["keyLockToggle"].isEnabled)
         tabs.buttons["Crossfade"].tap()

@@ -41,6 +41,7 @@ class PlayerViewModelBase: ObservableObject {
     @Published var discoveredVariants: [(index: UInt32, label: String)] = []
     @Published var abrIsAuto = true
     @Published var selectedVariantIndex: UInt32?
+    @Published var crossfadeEnabled = true
     @Published var crossfadeDuration: Float = 5
     @Published var crossfadeCurve: CrossfadeCurve = .equalPower
     @Published var crossfadeDepth: Float = 1
@@ -63,7 +64,7 @@ class PlayerViewModelBase: ObservableObject {
 
     static let availableRates: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
     static let defaultRate: Float = 1
-    static let crossfadeRange: ClosedRange<Float> = 0...8
+    static let crossfadeRange: ClosedRange<Float> = 0...32
 
     static func makePlayer() -> KitharaPlayer {
         let rules = bundledDrmProviders().map { provider -> KitharaPlayer.KeyRule in
@@ -100,7 +101,7 @@ class PlayerViewModelBase: ObservableObject {
             let catalog = try DemoPlaylist.load()
             for track in catalog.tracks {
                 guard let audioId = TrackId(track.id) else { throw CocoaError(.coderReadCorrupt) }
-                playlist.append(PlaylistEntry(id: allocateOccurrence(), audioId: audioId, name: track.title, url: track.url, subtitle: nil, beatGrid: .file(path: catalog.analysisURL(for: track).path, format: .trackAnalysisBinary)))
+                playlist.append(PlaylistEntry(id: allocateOccurrence(), audioId: audioId, name: track.title, url: track.url, subtitle: nil, beatGrid: .file(path: catalog.gridURL(for: track).path, format: .beatGridJson)))
             }
             if let first = playlist.first { openWindow(at: first.id, playing: false) }
         } catch { errorMessage = "Bundled playlist could not be loaded. \(error)" }
@@ -113,6 +114,7 @@ class PlayerViewModelBase: ObservableObject {
 
     var kithara: KitharaPlayer? { (player as? KitharaAudioPlayer)?.native }
     var supportsDJ: Bool { backend == .kithara }
+    var canConfigureCrossfade: Bool { supportsDJ && crossfadeEnabled }
     var canChooseHlsQuality: Bool { supportsDJ && !discoveredVariants.isEmpty }
     var canChangeRate: Bool { !supportsDJ || !syncRequested }
     var canSeek: Bool {
@@ -133,7 +135,7 @@ class PlayerViewModelBase: ObservableObject {
         guard supportsDJ else { return "Beat synchronization is unavailable in AVPlayer" }
         guard currentTrackId != nil else { return "No track selected" }
         guard syncRequested else { return "SYNC off" }
-        guard let state = synchronization?.tracks.first(where: { $0.uuid == currentTrackId }) else { return syncRequested ? "Waiting for prepared grid" : "SYNC off" }
+        guard let state = synchronization?.tracks.first(where: { $0.uuid == currentTrackId }) else { return "Preparing playback" }
         if let reason = state.reason { return reason }
         switch state.status {
         case .off: return "SYNC off"
@@ -162,7 +164,7 @@ class PlayerViewModelBase: ObservableObject {
             if let requestedTempo { try kithara.setSessionTempo(requestedTempo) }
             appliedTempo = try kithara.sessionTempo()
             tempoEdit = requestedTempo ?? appliedTempo ?? tempoEdit
-            try kithara.setCrossfadeSettings(CrossfadeSettings(duration: crossfadeDuration, curve: crossfadeCurve, depth: crossfadeDepth, position: crossfadePivot))
+            try kithara.setCrossfadeSettings(CrossfadeSettings(duration: crossfadeEnabled ? crossfadeDuration : 0, curve: crossfadeCurve, depth: crossfadeDepth, position: crossfadePivot))
             keyLockApplied = kithara.keyLock
             eqGains = (0..<kithara.eqBandCount).map { kithara.eqGain(band: $0) }
             gainCurve = try (0...64).map { try kithara.crossfadeGains(at: Float($0) / 64) }
@@ -274,7 +276,7 @@ class PlayerViewModelBase: ObservableObject {
         case .crossfadeSettingsChanged:
             guard let kithara else { return }
             let settings = kithara.crossfadeSettings
-            crossfadeDuration = settings.duration
+            if crossfadeEnabled { crossfadeDuration = settings.duration }
             crossfadeCurve = settings.curve
             crossfadeDepth = settings.depth
             crossfadePivot = settings.position
@@ -355,9 +357,33 @@ class PlayerViewModelBase: ObservableObject {
         if currentTrackId == nil { openWindow(at: id, playing: autoPlay) } else { prepareNext(prune: false) }
         return entry
     }
-    func selectTrack(_ id: Int64) { guard id != currentTrackId else { return }; openWindow(at: id, playing: true) }
-    func playNext() { guard currentTrackIndex + 1 < playlist.count else { return }; player.advanceToNextItem() }
-    func playPrev() { guard let previous = playlist[safe: currentTrackIndex - 1] else { return }; openWindow(at: previous.id, playing: isPlaying) }
+    func selectTrack(_ id: Int64) {
+        guard id != currentTrackId, let entry = playlist.first(where: { $0.id == id }) else { return }
+        guard let kithara, let current = player.currentAudioItem else {
+            openWindow(at: id, playing: true)
+            return
+        }
+        let item: KitharaAudioItem
+        if let queued = player.items().first(where: { $0.uuid == id }) as? KitharaAudioItem {
+            item = queued
+        } else {
+            guard let created = makeItem(entry) as? KitharaAudioItem else { return }
+            item = created
+            subscribeItem(item)
+            player.insert(item, after: current)
+        }
+        do {
+            try kithara.selectItem(item.native, transition: crossfadeEnabled ? .crossfade : .cut)
+            errorMessage = nil
+        }
+        catch { errorMessage = String(describing: error) }
+    }
+    func playNext() { guard let next = playlist[safe: currentTrackIndex + 1] else { return }; selectTrack(next.id) }
+    func playPrev() {
+        guard let previous = playlist[safe: currentTrackIndex - 1] else { return }
+        if isPlaying { selectTrack(previous.id) }
+        else { openWindow(at: previous.id, playing: false) }
+    }
     func advanceToNextItem() { playNext() }
     func togglePlayPause() { isPlaying ? player.pause() : player.play() }
     func stop() {
@@ -423,8 +449,15 @@ class PlayerViewModelBase: ObservableObject {
         catch { errorMessage = String(describing: error) }
     }
     func setCrossfadeDuration(_ seconds: Float) { setCrossfade(duration: seconds) }
-    func setCrossfade(duration: Float? = nil, curve: CrossfadeCurve? = nil, depth: Float? = nil, pivot: Float? = nil) {
+    func setCrossfadeEnabled(_ enabled: Bool) {
         guard supportsDJ, let kithara else { return }
+        do {
+            try kithara.setCrossfadeSettings(CrossfadeSettings(duration: enabled ? crossfadeDuration : 0, curve: crossfadeCurve, depth: crossfadeDepth, position: crossfadePivot))
+            crossfadeEnabled = enabled
+        } catch { errorMessage = String(describing: error) }
+    }
+    func setCrossfade(duration: Float? = nil, curve: CrossfadeCurve? = nil, depth: Float? = nil, pivot: Float? = nil) {
+        guard canConfigureCrossfade, let kithara else { return }
         do {
             let settings = try CrossfadeSettings(duration: duration ?? crossfadeDuration, curve: curve ?? crossfadeCurve, depth: depth ?? crossfadeDepth, position: pivot ?? crossfadePivot)
             try kithara.setCrossfadeSettings(settings)

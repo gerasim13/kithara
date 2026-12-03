@@ -1,8 +1,8 @@
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use anyhow::{Context, Result, bail};
@@ -94,10 +94,9 @@ pub fn format_path(root: &Path, path: &Path, tools: &ToolsConfig) -> Result<()> 
     let Some(target) = path_format_target(&path) else {
         return Ok(());
     };
-    let command = path_format_command(target, &root, &path, tools);
-    if target == PathFormatTarget::Json {
-        return write_json_format(&command, &root, &path);
-    }
+    let Some(command) = path_format_command(target, &root, &path, tools) else {
+        return write_json_format(&root, &path);
+    };
     let status = Command::new(command.program)
         .current_dir(&root)
         .args(&command.args)
@@ -139,9 +138,9 @@ fn path_format_command<'a>(
     root: &Path,
     path: &Path,
     tools: &'a ToolsConfig,
-) -> PathFormatCommand<'a> {
+) -> Option<PathFormatCommand<'a>> {
     match target {
-        PathFormatTarget::Rust => PathFormatCommand {
+        PathFormatTarget::Rust => Some(PathFormatCommand {
             program: "rustup",
             args: vec![
                 "run".into(),
@@ -155,59 +154,35 @@ fn path_format_command<'a>(
                 "skip_children=true".into(),
                 path.as_os_str().to_owned(),
             ],
-        },
-        PathFormatTarget::Toml => PathFormatCommand {
+        }),
+        PathFormatTarget::Toml => Some(PathFormatCommand {
             program: tools.program("taplo"),
             args: vec!["format".into(), path.as_os_str().to_owned()],
-        },
-        PathFormatTarget::Json => json_format_command(tools),
+        }),
+        PathFormatTarget::Json => None,
     }
 }
 
-fn json_format_command(tools: &ToolsConfig) -> PathFormatCommand<'_> {
-    const ARGS: [&str; 4] = ["--indent", "2", "--stdin", "--stdout"];
-
-    PathFormatCommand {
-        program: tools.program("tidy-json"),
-        args: ARGS.iter().map(OsString::from).collect(),
-    }
-}
-
-fn write_json_format(command: &PathFormatCommand<'_>, root: &Path, path: &Path) -> Result<()> {
+fn write_json_format(root: &Path, path: &Path) -> Result<()> {
     if is_commented_json(path.strip_prefix(root).unwrap_or(path)) {
         return Ok(());
     }
-    let Some(formatted) = json_reformatted(command, path)? else {
+    let Some(formatted) = json_reformatted(path)? else {
         return Ok(());
     };
     fs::write(path, formatted).with_context(|| format!("write {}", path.display()))
 }
 
-/// The tidy-json rendering of `path`, or `None` when the file already carries
-/// it byte for byte.
-fn json_reformatted(command: &PathFormatCommand<'_>, path: &Path) -> Result<Option<Vec<u8>>> {
+/// The canonical JSON rendering, or `None` when the bytes already match.
+fn json_reformatted(path: &Path) -> Result<Option<Vec<u8>>> {
     let current = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let input = File::open(path).with_context(|| format!("open {} for stdin", path.display()))?;
-    let output = Command::new(command.program)
-        .args(&command.args)
-        .stdin(Stdio::from(input))
-        .output()
-        .with_context(|| format!("run `{}` on {}", command.program, path.display()))?;
-    if !output.status.success() || !output.stderr.is_empty() {
-        return Err(ChildFailure::captured(
-            format!("`{}` on {}", command.program, path.display()),
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
-    }
-    if output.stdout.is_empty() {
-        bail!(
-            "`{}` printed nothing for {}",
-            command.program,
-            path.display()
-        );
-    }
-    Ok((output.stdout != current).then_some(output.stdout))
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&current).with_context(|| format!("parse {}", path.display()))?;
+    document.sort_all_objects();
+    let mut formatted = serde_json::to_vec_pretty(&document)
+        .with_context(|| format!("format {}", path.display()))?;
+    formatted.push(b'\n');
+    Ok((formatted != current).then_some(formatted))
 }
 
 fn selected_targets(args: &FormatArgs) -> Vec<FormatTarget> {
@@ -232,7 +207,7 @@ fn run_target(target: FormatTarget, check: bool, ctx: &Ctx) -> Result<()> {
         FormatTarget::Rust => run_rustfmt(check),
         FormatTarget::Manifest => run_manifest_format(check, ctx),
         FormatTarget::Toml => run_toml_format(check, ctx),
-        FormatTarget::Json => run_json_format(check, ctx),
+        FormatTarget::Json => run_json_format(check),
         FormatTarget::Markdown => run_markdown_format(check, ctx),
     }
 }
@@ -302,18 +277,10 @@ fn run_toml_format(check: bool, ctx: &Ctx) -> Result<()> {
     run_path_status(program, &args, &files)
 }
 
-fn run_json_format(check: bool, ctx: &Ctx) -> Result<()> {
-    let command = json_format_command(&ctx.config.tools);
-    check_tool(
-        command.program,
-        &["--version"],
-        ctx.config
-            .tools
-            .install_hint("tidy-json", "cargo install --locked tidy-json"),
-    )?;
+fn run_json_format(check: bool) -> Result<()> {
     let mut unformatted = Vec::new();
     for file in collect_files(Path::new("."), FileKind::Json)? {
-        let Some(formatted) = json_reformatted(&command, &file)? else {
+        let Some(formatted) = json_reformatted(&file)? else {
             continue;
         };
         if check {
@@ -494,7 +461,7 @@ fn matches_file_kind(path: &Path, kind: FileKind) -> bool {
     }
 }
 
-/// tidy-json prints plain JSON; these three carry comments.
+/// These three JSON files carry comments.
 fn is_commented_json(path: &Path) -> bool {
     const COMMENTED: [&str; 3] = [".zed/debug.json", ".zed/settings.json", ".zed/tasks.json"];
 
@@ -614,7 +581,8 @@ mod tests {
             Path::new("/root"),
             Path::new("/root/a.toml"),
             &tools,
-        );
+        )
+        .expect("external formatter");
 
         assert_eq!(command.program, "/opt/pinned/bin/taplo");
     }
@@ -652,7 +620,8 @@ mod tests {
         let toml = Path::new("/repo/.config/example.toml");
         let tools = ToolsConfig::default();
 
-        let rust_command = path_format_command(PathFormatTarget::Rust, root, rust, &tools);
+        let rust_command = path_format_command(PathFormatTarget::Rust, root, rust, &tools)
+            .expect("external formatter");
         assert_eq!(rust_command.program, "rustup");
         assert_eq!(rust_command.args.first(), Some(&OsString::from("run")));
         assert!(
@@ -672,7 +641,8 @@ mod tests {
         );
         assert_eq!(rust_command.args.last(), Some(&rust.as_os_str().to_owned()));
 
-        let toml_command = path_format_command(PathFormatTarget::Toml, root, toml, &tools);
+        let toml_command = path_format_command(PathFormatTarget::Toml, root, toml, &tools)
+            .expect("external formatter");
         assert_eq!(toml_command.program, "taplo");
         assert_eq!(toml_command.args, [OsString::from("format"), toml.into()]);
     }
@@ -726,24 +696,52 @@ mod tests {
     }
 
     #[test]
-    fn json_path_command_formats_through_stdin() {
-        let json = Path::new("/repo/tests/example.jsonc");
-        let tools = ToolsConfig::default();
+    fn json_path_format_preserves_numbers_and_is_idempotent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("grid.json");
+        let source = br#"{"bpm":125.00195112797783,"beats":[0.09612086533333397,0.47999740663403956],"integer":9007199254740993}"#;
+        let expected: serde_json::Value = serde_json::from_slice(source)?;
+        fs::write(&path, source)?;
+        format_path(root.path(), &path, &ToolsConfig::default())?;
+        let bytes = fs::read(&path)?;
+        let actual: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(actual, expected);
+        format_path(root.path(), &path, &ToolsConfig::default())?;
+        assert_eq!(fs::read(&path)?, bytes);
+        Ok(())
+    }
 
-        let command = path_format_command(PathFormatTarget::Json, Path::new("/repo"), json, &tools);
-
-        assert_eq!(command.program, "tidy-json");
+    #[test]
+    fn json_path_format_sorts_nested_keys() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("nested.json");
+        fs::write(&path, br#"{"z":2,"a":[{"z":1,"a":0}]}"#)?;
+        format_path(root.path(), &path, &ToolsConfig::default())?;
         assert_eq!(
-            command.args,
-            ["--indent", "2", "--stdin", "--stdout"].map(OsString::from)
+            fs::read_to_string(&path)?,
+            r#"{
+  "a": [
+    {
+      "a": 0,
+      "z": 1
+    }
+  ],
+  "z": 2
+}
+"#
         );
-        assert!(
-            !command
-                .args
-                .iter()
-                .any(|arg| arg == json.as_os_str() || arg == "--write"),
-            "tidy-json reads the file from stdin"
-        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_json_is_not_overwritten() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("invalid.json");
+        let source = b"{invalid";
+        fs::write(&path, source)?;
+        assert!(format_path(root.path(), &path, &ToolsConfig::default()).is_err());
+        assert_eq!(fs::read(&path)?, source);
+        Ok(())
     }
 
     #[test]

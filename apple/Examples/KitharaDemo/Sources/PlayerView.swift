@@ -205,7 +205,8 @@ struct PlayerView: View {
                 }
             }
             .padding(16)
-            .availability(model.supportsDJ, "AVPlayer uses ordinary queue transitions")
+            .availability(model.canConfigureCrossfade, model.supportsDJ ? "Crossfade is off; enable it in Settings" : "AVPlayer uses ordinary queue transitions")
+            if model.supportsDJ && !model.crossfadeEnabled { unavailable("Crossfade is off. Enable it in Settings to adjust the transition.") }
             if !model.supportsDJ { unavailable("AVPlayer uses ordinary queue transitions; mix tempo and crossfade are unavailable") }
         }
     }
@@ -220,13 +221,15 @@ struct PlayerView: View {
                 .accessibilityIdentifier("backendPicker")
                 Text("Changing player preserves the selected occurrence and seekable position, then pauses.").font(.subheadline).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 16) {
+                    Toggle("Crossfade", isOn: Binding(get: { model.crossfadeEnabled }, set: { model.setCrossfadeEnabled($0) }))
+                        .accessibilityIdentifier("crossfadeToggle")
                     Toggle("Beat synchronization", isOn: Binding(get: { model.syncRequested }, set: { model.setSync($0) }))
                         .accessibilityIdentifier("syncToggle")
                     Toggle("Key Lock", isOn: Binding(get: { model.keyLockRequested }, set: { model.setKeyLock($0) }))
                         .accessibilityIdentifier("keyLockToggle")
                     Text(model.keyLockApplied ? "Key Lock applied" : "Key Lock not applied").font(.subheadline).foregroundStyle(.secondary)
                 }
-                .availability(model.supportsDJ, "The AVPlayer adapter does not provide beat synchronization or verified Key Lock")
+                .availability(model.supportsDJ, "The AVPlayer adapter does not provide crossfade, beat synchronization or verified Key Lock")
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Playback speed").font(.headline)
                     Picker("Playback speed", selection: Binding(get: { model.selectedRate }, set: { model.setRate($0) })) {
