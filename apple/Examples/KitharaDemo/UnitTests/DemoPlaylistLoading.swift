@@ -96,6 +96,45 @@ struct DemoPlaylistLoading {
 
 extension IntegrationRegressionsIOS {
     @MainActor
+    @Test("Playlist tracks accept five early seeks while audio bodies remain incomplete", arguments: DemoBinding.allCases)
+    func playlistTracksAcceptRapidSeeksBeforeDownloadCompletes(binding: DemoBinding) async throws {
+        let catalog = try DemoPlaylist.load()
+        let model: PlayerViewModelBase = binding == .combine ? PlayerViewModelCombine(loadPlaylist: false) : PlayerViewModelRx(loadPlaylist: false)
+        model.toggleMute()
+        defer { model.stop() }
+        var fixtures: [TestServerFixture.BehaviorHandle] = []
+        for (index, track) in catalog.tracks.enumerated() {
+            let fixture = try await TestServerFixture.registerBehavior(.init(content: .signal(name: "signal_mp3_track_sine440_187s.mp3", shape: .tagged), delivery: .gated(afterBytes: 1_048_576)))
+            fixtures.append(fixture)
+            model.playlist.append(PlaylistEntry(id: Int64(index + 1), audioId: try #require(TrackId(track.id)), name: track.title, url: fixture.childURL("audio.mp3").absoluteString, subtitle: nil, beatGrid: .file(path: try bundledGridURL(track.id).path, format: .beatGridJson)))
+        }
+        let entries = model.playlist
+        for (index, track) in entries.enumerated() {
+            try #require(await contractFact { model.outgoingTrackId == nil })
+            model.selectTrack(track.id)
+            let ready = await contractFact {
+                model.currentTrackId == track.id && model.canSeek
+                    && model.synchronization?.tracks.contains { $0.uuid == track.id && ($0.status == .on || $0.status == .correcting) } == true
+            }
+            try #require(ready, "Track \(track.name), current \(String(describing: model.currentTrackId)), error \(model.errorMessage ?? "none"), synchronization \(String(describing: model.synchronization))")
+            let initial = model.player.currentTime
+            try #require(await contractFact { model.player.currentTime > initial + 0.05 })
+            try #require(try await TestServerFixture.pending(fixtures[index]) > 0)
+            for target in [6.0, 55.0, 14.0, 80.0, 30.0] {
+                try #require(try await TestServerFixture.pending(fixtures[index]) > 0)
+                model.onSeekStarted()
+                model.onSeekEnded(target)
+                try #require(await contractFact { !model.isSeeking })
+                try #require(model.errorMessage == nil, "Track \(track.name), seek \(target): \(model.errorMessage ?? "none")")
+                try await Task.sleep(for: .milliseconds(180))
+            }
+            try await TestServerFixture.release(fixtures[index])
+            let advanced = await contractFact { model.currentTrackId == track.id && model.player.currentTime > 30.25 }
+            try #require(advanced, "Track \(track.name), current \(String(describing: model.currentTrackId)), time \(model.player.currentTime), error \(model.errorMessage ?? "none")")
+        }
+    }
+
+    @MainActor
     @Test("Prepared catalog tracks accept synchronized seeks before and during crossfade")
     func preparedCatalogAcceptsSynchronizedSeeks() async throws {
         let catalog = try DemoPlaylist.load()
