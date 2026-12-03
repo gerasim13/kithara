@@ -156,6 +156,7 @@ mod tests {
 
     use futures::task::noop_waker;
     use kithara_abr::{Abr, AbrController, AbrMode, AbrSettings, VariantIndex};
+    use kithara_assets::AssetResource;
     use kithara_download::Peer;
     use kithara_events::DeferredBus;
     use kithara_platform::{
@@ -170,6 +171,7 @@ mod tests {
     use crate::{
         handle::StreamPeer,
         peer::{HlsPeer, track::HlsTrackState},
+        playlist::PlaylistCache,
         stream::HlsCoordEnv,
         variant::{
             PlaylistTail, VariantParts,
@@ -243,13 +245,27 @@ mod tests {
             b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"\nradio.m3u8\n",
         )
         .expect("master");
-        let refresh = LiveRefresh {
-            loaders: vec![],
-            master,
-            keys,
-            pending: Some(pending),
-            delay: Duration::from_secs(1),
-        };
+        let cache = PlaylistCache::new(
+            ctx.scope.clone(),
+            stream_peer.peer_handle(),
+            ctx.config.pools.clone(),
+        );
+        let master_key = ctx
+            .scope
+            .key(&AssetResource::Url(ctx.config.url.clone()))
+            .expect("master key");
+        let loader = VariantPlaylist::for_variant(
+            &cache,
+            &ctx.scope,
+            &ctx.config.url,
+            &master_key,
+            &master.variants[0],
+        )
+        .expect("variant loader");
+        let mut refresh =
+            LiveRefresh::new(vec![loader], master, keys, std::slice::from_ref(&media))
+                .expect("live refresh");
+        refresh.pending = Some(pending);
         let (_tx, rx) = mpsc::unbounded_channel();
         let mut track = HlsTrackState::new(coord.clone(), reader.clone(), rx, Some(refresh));
         let waker = noop_waker();
