@@ -179,7 +179,12 @@ impl Sources {
     }
 }
 
-fn checkout(path: PathBuf, repository: &str, source: &str, log: &mut Log) -> Result<PathBuf> {
+pub(super) fn checkout(
+    path: PathBuf,
+    repository: &str,
+    source: &str,
+    log: &mut Log,
+) -> Result<PathBuf> {
     ensure!(
         !source.starts_with('-') && !source.chars().any(char::is_control),
         "invalid benchmark ref"

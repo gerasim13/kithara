@@ -30,7 +30,7 @@ impl BenchMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AllocatorPolicy {
     #[default]
@@ -56,7 +56,7 @@ impl AllocatorPolicy {
         }
     }
 
-    fn inner_backend(self) -> &'static str {
+    pub(super) fn inner_backend(self) -> &'static str {
         match self {
             Self::System | Self::AllocDisabler | Self::Counting => "system",
             Self::Mimalloc => "mimalloc",
@@ -127,7 +127,7 @@ pub(super) struct Observation {
     guard: Option<GuardObservation>,
     heap: Option<HeapObservation>,
     worker: Option<WorkerObservation>,
-    other: BTreeMap<String, serde_json::Value>,
+    pub(super) other: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

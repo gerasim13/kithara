@@ -21,7 +21,12 @@ pub(super) struct Binary {
     libraries: (&'static str, OsString),
     executable: PathBuf,
     root: PathBuf,
-    target_dir: PathBuf,
+    artifact_root: ArtifactRoot,
+}
+
+enum ArtifactRoot {
+    Cargo(PathBuf),
+    Invocation,
 }
 
 pub(super) fn build(
@@ -78,21 +83,26 @@ pub(super) fn build(
         Path::new(String::from_utf8(libdir.stdout)?.trim()),
     )?;
     let root = root.into();
-    let target_dir = directory.to_path_buf();
     Ok(Binary {
         libraries,
         executable,
         root,
-        target_dir,
+        artifact_root: ArtifactRoot::Cargo(directory.to_path_buf()),
     })
 }
 
 impl Binary {
-    fn command(&self, data: &Path) -> Command {
+    pub(super) fn command(&self, data: &Path) -> Command {
         let mut command = Command::new(&self.executable);
         command
             .current_dir(&self.root)
-            .env("CARGO_TARGET_DIR", &self.target_dir)
+            .env(
+                "CARGO_TARGET_DIR",
+                match &self.artifact_root {
+                    ArtifactRoot::Cargo(directory) => directory.as_path(),
+                    ArtifactRoot::Invocation => data,
+                },
+            )
             .env("CRITERION_HOME", data)
             .env(self.libraries.0, &self.libraries.1);
         command
@@ -132,22 +142,39 @@ impl Binary {
     }
 
     pub(super) fn test(&self, filter: &str, data: &Path, log: &mut Log) -> Result<Vec<u8>> {
-        let output = log.output(
-            self.command(data).args([
-                "--criterion",
-                "--bench",
-                "--test",
-                "--criterion-arg",
-                filter,
-            ]),
-            false,
-        )?;
+        let output = log.output(&mut self.test_command(filter, data), false)?;
         Ok(output.stdout)
+    }
+
+    pub(super) fn test_command(&self, filter: &str, data: &Path) -> Command {
+        let mut command = self.command(data);
+        command.args([
+            "--criterion",
+            "--bench",
+            "--test",
+            "--criterion-arg",
+            filter,
+        ]);
+        command
     }
 
     pub(super) fn retain(&self, destination: &Path) -> Result<String> {
         fs::copy(&self.executable, destination)?;
         Ok(sha256(&fs::read(destination)?))
+    }
+
+    pub(super) fn digest(&self) -> Result<String> {
+        Ok(sha256(&fs::read(&self.executable)?))
+    }
+
+    pub(super) fn relocated(mut self, executable: &Path) -> Result<Self> {
+        ensure!(
+            sha256(&fs::read(executable)?) == self.digest()?,
+            "retained executable differs from built binary"
+        );
+        self.executable = executable.to_path_buf();
+        self.artifact_root = ArtifactRoot::Invocation;
+        Ok(self)
     }
 
     pub(super) fn allocate(
@@ -159,6 +186,21 @@ impl Binary {
         data: &Path,
         log: &mut Log,
     ) -> Result<()> {
+        log.output(
+            &mut self.allocation_command(filter, json, markdown, observations, data),
+            false,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn allocation_command(
+        &self,
+        filter: &str,
+        json: &Path,
+        markdown: &Path,
+        observations: &Path,
+        data: &Path,
+    ) -> Command {
         let mut command = self.command(data);
         command
             .env("KITHARA_BENCH_OBSERVATIONS", observations)
@@ -167,8 +209,7 @@ impl Binary {
             .arg("--export-md")
             .arg(markdown)
             .args(["--criterion-arg", filter]);
-        log.output(&mut command, false)?;
-        Ok(())
+        command
     }
 
     pub(super) fn measure(

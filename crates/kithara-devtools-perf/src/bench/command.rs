@@ -43,6 +43,8 @@ enum BenchCommand {
     Run(Request),
     /// Compile, then execute only when `RUN_BENCHMARKS=1`.
     Ci(Request),
+    /// Run or verify a frozen paired allocator experiment.
+    Qualify(super::qualification::QualificationArgs),
     /// Start the existing Linux or Mac CI benchmark job.
     Dispatch(dispatch::DispatchArgs),
 }
@@ -405,6 +407,7 @@ pub(crate) fn run(args: &BenchArgs, ctx: &Ctx) -> Result<()> {
             return Ok(());
         }
         BenchCommand::Dispatch(args) => return dispatch::run(args, ctx),
+        BenchCommand::Qualify(args) => return super::qualification::run(args, ctx),
         BenchCommand::Build(request) => (request, false),
         BenchCommand::Run(request) => (request, true),
         BenchCommand::Ci(request) => (
@@ -427,6 +430,16 @@ pub(crate) fn run(args: &BenchArgs, ctx: &Ctx) -> Result<()> {
 pub(super) struct Log(File);
 
 impl Log {
+    pub(super) fn create_new(path: &Path) -> Result<Self> {
+        Ok(Self(
+            File::create_new(path).context("create immutable benchmark log")?,
+        ))
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        self.0.sync_all().context("finish retained benchmark log")
+    }
+
     pub(super) fn line(&mut self, text: &str) -> Result<()> {
         println!("{text}");
         writeln!(self.0, "{text}")?;
@@ -434,8 +447,18 @@ impl Log {
     }
 
     pub(super) fn output(&mut self, command: &mut Command, json: bool) -> Result<Output> {
+        self.output_observed(command, json)
+            .map(|(_, output)| output)
+    }
+
+    pub(super) fn output_observed(
+        &mut self,
+        command: &mut Command,
+        json: bool,
+    ) -> Result<(u32, Output)> {
         self.line(&format!("$ {command:?}"))?;
-        let output = stream_output(command, &mut self.0).context("start benchmark command")?;
+        let (pid, output) =
+            stream_output(command, &mut self.0).context("start benchmark command")?;
         if !json || !output.status.success() {
             io::stdout().write_all(&output.stdout)?;
             self.0.write_all(&output.stdout)?;
@@ -446,7 +469,7 @@ impl Log {
                 output.status.code(),
             ));
         }
-        Ok(output)
+        Ok((pid, output))
     }
 }
 
@@ -459,11 +482,12 @@ impl Log {
 ///
 /// Wait for the child and join the stdout reader before returning an I/O error.
 /// Preserve the first error when cleanup also fails.
-fn stream_output(command: &mut Command, log: &mut File) -> io::Result<Output> {
+fn stream_output(command: &mut Command, log: &mut File) -> io::Result<(u32, Output)> {
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    let pid = child.id();
     let mut stdout = child.stdout.take().expect("benchmark stdout is piped");
     let mut child_stderr = child.stderr.take().expect("benchmark stderr is piped");
     // Drain stdout on its own thread so the child is never blocked on a full
@@ -516,11 +540,14 @@ fn stream_output(command: &mut Command, log: &mut File) -> io::Result<Output> {
     if let Some(error) = primary_error.or(join_error).or(wait_error) {
         return Err(error);
     }
-    Ok(Output {
-        status: status.expect("status present when no error"),
-        stdout: stdout_collected,
-        stderr: stderr_collected,
-    })
+    Ok((
+        pid,
+        Output {
+            status: status.expect("status present when no error"),
+            stdout: stdout_collected,
+            stderr: stderr_collected,
+        },
+    ))
 }
 
 fn execute(ctx: &Ctx, request: &Request, measure: bool, input: Option<&str>) -> Result<()> {
