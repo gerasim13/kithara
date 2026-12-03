@@ -486,7 +486,7 @@ class PlayerViewModelBase: ObservableObject {
                 guard let self, self.generation == revision else { return }
                 self.isSeeking = false
                 self.currentTime = self.player.currentTime
-                if !finished { self.errorMessage = "Seek failed" }
+                self.errorMessage = finished ? nil : "Seek failed"
             }
         }
     }

@@ -279,7 +279,7 @@ where
                             .snapshot()
                             .as_ref()
                             .mark
-                            .is_some_and(|mark| mark.lane.segment == segment)
+                            .is_some_and(|mark| mark.lane.segment >= segment)
                     }),
                 }
         }) {

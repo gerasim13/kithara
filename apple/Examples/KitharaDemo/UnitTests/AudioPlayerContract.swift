@@ -9,6 +9,20 @@ import Testing
 
 extension IntegrationRegressionsIOS {
     @MainActor
+    @Test("A successful seek clears the previous seek error", arguments: DemoBinding.allCases)
+    func successfulSeekClearsPreviousError(binding: DemoBinding) async throws {
+        let (model, _) = try makeModel(binding: binding)
+        defer { model.stop() }
+        model.togglePlayPause()
+        try #require(await contractFact { model.canSeek && model.currentTime > 0.1 })
+        model.errorMessage = "Seek failed"
+        model.onSeekStarted()
+        model.onSeekEnded(2)
+        try #require(await contractFact { !model.isSeeking && model.player.currentTime >= 2 })
+        #expect(model.errorMessage == nil)
+    }
+
+    @MainActor
     @Test("A repeated current-item event retains a selection that is still loading", arguments: DemoBinding.allCases)
     func repeatedCurrentEventRetainsLoadingSelection(binding: DemoBinding) async throws {
         let fixture = try await TestServerFixture.registerBehavior(.init(content: .signal(name: "signal_mp3_track_sine440_187s.mp3", shape: .tagged), delivery: .gated(afterBytes: 0)))

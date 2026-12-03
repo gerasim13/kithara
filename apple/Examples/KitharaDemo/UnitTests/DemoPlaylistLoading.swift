@@ -96,6 +96,38 @@ struct DemoPlaylistLoading {
 
 extension IntegrationRegressionsIOS {
     @MainActor
+    @Test("Prepared catalog tracks accept synchronized seeks before and during crossfade")
+    func preparedCatalogAcceptsSynchronizedSeeks() async throws {
+        let catalog = try DemoPlaylist.load()
+        let player = KitharaPlayer(config: .init(store: AssetStore(), crossfadeSettings: try CrossfadeSettings(duration: 10)))
+        player.isMuted = true
+        defer { player.stop() }
+        try player.setSync(true)
+        try player.setKeyLock(true)
+        let source = try TestServerFixture.signal("signal_mp3_track_sine440_187s.mp3").absoluteString
+        for (index, track) in catalog.tracks.prefix(2).enumerated() {
+            try player.append(KitharaPlayerItem(url: source, audioId: try #require(TrackId(track.id)), uuid: Int64(index + 1), beatGrid: .file(path: try bundledGridURL(track.id).path, format: .beatGridJson)))
+        }
+        player.play()
+        try #require(await contractFact { player.currentTime > 0.1 && player.items().allSatisfy { $0.durationSec > 0 } })
+        for target in [10.0, 30.0] {
+            let accepted = await withCheckedContinuation { continuation in
+                player.seek(to: target, tolerance: nil) { continuation.resume(returning: $0) }
+            }
+            try #require(accepted, "Synchronized seek to \(target) was refused")
+            let advanced = await contractFact { player.currentTime > target + 1 }
+            try #require(advanced, "Seek to \(target), published position: \(player.currentTime)")
+        }
+        try player.next(transition: .crossfade)
+        try #require(await contractFact { player.currentAudioItem?.uuid == 2 && player.currentTime > 0.1 })
+        let accepted = await withCheckedContinuation { continuation in
+            player.seek(to: 20, tolerance: nil) { continuation.resume(returning: $0) }
+        }
+        try #require(accepted, "Synchronized seek during crossfade was refused")
+        try #require(await contractFact { player.currentAudioItem?.uuid == 2 && player.currentTime > 21 })
+    }
+
+    @MainActor
     @Test("A remote catalog grid is fetched by the native SDK and playback advances")
     func remoteCatalogGridFeedsNativePlayer() async throws {
         let bundled = try DemoPlaylist.load()
