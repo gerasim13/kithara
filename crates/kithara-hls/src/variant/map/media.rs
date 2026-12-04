@@ -13,6 +13,56 @@ impl<S> HlsVariant<S>
 where
     S: HasPool<u8> + Send + Sync + 'static,
 {
+    /// Contiguous cached timeline span available without more network, measured
+    /// from the start of the active variant. Takes the maximum of the cached
+    /// prefix from segment 0 and any contiguous cached run starting at the
+    /// reader's current segment, gated on the `#EXT-X-MAP` init segment when
+    /// present.
+    pub(crate) fn cached_duration(&self, byte_offset: u64) -> Duration {
+        let init_cached = self
+            .segments
+            .init
+            .as_ref()
+            .is_none_or(|init| self.segment_is_cached(init));
+        if !init_cached {
+            return Duration::ZERO;
+        }
+        let from_start = self.contiguous_cached_end(0);
+        let from_reader = self
+            .cached_reader_segment(byte_offset)
+            .filter(|&seg| seg > 0)
+            .map_or(Duration::ZERO, |seg| self.contiguous_cached_end(seg));
+        from_start.max(from_reader)
+    }
+
+    fn cached_reader_segment(&self, byte_offset: u64) -> Option<usize> {
+        self.demand_segment_at_offset(byte_offset)
+            .map(|idx| idx as usize)
+            .or_else(|| {
+                let total = self.total_bytes();
+                (total > 0 && byte_offset >= total)
+                    .then(|| self.segments.len().checked_sub(1))
+                    .flatten()
+            })
+    }
+
+    fn contiguous_cached_end(&self, start_seg: usize) -> Duration {
+        let mut end = Duration::ZERO;
+        for seg in self.segments.iter().skip(start_seg) {
+            if !self.segment_is_cached(seg) {
+                break;
+            }
+            if let Some(media) = seg.as_media() {
+                end = media.decode_time().saturating_add(media.duration());
+            }
+        }
+        end
+    }
+
+    fn segment_is_cached(&self, seg: &Segment) -> bool {
+        seg.state().is_loaded() || seg.committed_len(&self.segments.scope).is_some()
+    }
+
     /// Committed on-disk length for media segment `seg_idx` when its resource
     /// is `Committed` with a known `final_len` — the skip-fetch guard's size
     /// source. `None` when the index is out of range.

@@ -324,6 +324,7 @@ where
         let signal = self.signal.clone();
         self.settle_inner(bytes_written, err);
         signal.fire();
+        signal.wake_peer();
     }
 
     /// A cancelled fetch still owns its slot, since eviction never takes one from its claim, so it

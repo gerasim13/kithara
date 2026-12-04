@@ -255,12 +255,16 @@ where
                 .broadcast_eviction(&outcome.ctx, &key, outcome.seg_at_reader);
         }
 
-        if budget == 0 {
-            return Poll::Pending;
+        let cmds = if budget == 0 {
+            Vec::new()
+        } else {
+            self.session_turns
+                .dispatch(&outcome.coord, &outcome.ctx, budget)
+        };
+        // Serialize snapshots so concurrent commits cannot publish an older cache frontier last.
+        if let Some(state) = self.state.lock().as_ref() {
+            state.coord.refresh_cached();
         }
-        let cmds = self
-            .session_turns
-            .dispatch(&outcome.coord, &outcome.ctx, budget);
         if cmds.is_empty() {
             return Poll::Pending;
         }
