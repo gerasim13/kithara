@@ -7,8 +7,12 @@ use kithara_assets::{AssetSource, ResourceKey};
 use kithara_bufpool::HasPool;
 use kithara_download::Peer;
 use kithara_events::{DeferredBus, EventBus};
-use kithara_platform::{CancelScope, sync::Arc, tokio::sync::mpsc, traits::FromWithParams};
-use kithara_stream::{ActivityWriter, PlayheadState, PlayheadWrite, SourceError, StreamType};
+use kithara_platform::{
+    CancelScope, CancelToken, sync::Arc, time::Duration, tokio::sync::mpsc, traits::FromWithParams,
+};
+use kithara_stream::{
+    Activity, ActivityWriter, PlayheadState, PlayheadWrite, SourceError, StreamType,
+};
 
 use super::{
     coord::{HlsCoord, HlsCoordEnv},
@@ -29,6 +33,108 @@ use crate::{
 
 /// Marker type for HLS streaming.
 pub struct Hls<S>(PhantomData<fn() -> S>);
+
+/// Playlist-level metadata resolved without downloading keys or segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HlsMetadata {
+    pub duration: Option<Duration>,
+    pub has_protected_content: bool,
+}
+
+impl<S> Hls<S>
+where
+    S: HasPool<u8> + Send + Sync + 'static,
+{
+    /// Fetch and parse the master and variant playlists to resolve duration
+    /// and encryption status without prefetching keys or media segments.
+    ///
+    /// # Errors
+    /// Returns a source error when playlist loading or parsing fails.
+    pub async fn probe_metadata(config: HlsConfig<S>) -> Result<HlsMetadata, SourceError> {
+        let stream_scope = CancelScope::new(config.cancel.clone());
+        let cancel = stream_scope.token();
+        let activity_writer = ActivityWriter::new();
+        let result = async {
+            let peer = register_stream_peer(&config, activity_writer.reader(), &cancel)?;
+            let (master, media_playlists) =
+                load_playlists(&peer.stream_peer, &peer.bus, &config).await?;
+            let playlist_state = PlaylistState::build(&master.variants[..], &media_playlists[..]);
+            let metadata = HlsMetadata {
+                duration: playlist_state.track_duration(),
+                has_protected_content: has_protected_content(&media_playlists),
+            };
+            peer.bus.publish(HlsEvent::PlaylistsLoaded {
+                duration: metadata.duration,
+                has_protected_content: metadata.has_protected_content,
+            });
+            Ok(metadata)
+        }
+        .await;
+        stream_scope.cancel();
+        result
+    }
+}
+
+fn has_protected_content(media_playlists: &[MediaPlaylist]) -> bool {
+    media_playlists.iter().any(|playlist| {
+        playlist
+            .init_segment
+            .as_ref()
+            .is_some_and(|init| init.key.is_some())
+            || playlist
+                .segments
+                .iter()
+                .any(|segment| segment.key.is_some())
+    })
+}
+
+struct RegisteredPeer<S>
+where
+    S: HasPool<u8> + Send + Sync + 'static,
+{
+    bus: EventBus,
+    hls_peer: Arc<HlsPeer<S>>,
+    stream_peer: StreamPeer<S>,
+}
+
+fn register_stream_peer<S>(
+    config: &HlsConfig<S>,
+    activity: Activity,
+    cancel: &CancelToken,
+) -> Result<RegisteredPeer<S>, SourceError>
+where
+    S: HasPool<u8> + Send + Sync + 'static,
+{
+    let bus = config
+        .bus
+        .clone()
+        .unwrap_or_else(|| EventBus::new(config.event_channel_capacity));
+    let source = AssetSource::Remote {
+        url: config.url.clone(),
+        discriminator: config.discriminator.clone(),
+    };
+    let scope = config
+        .store
+        .scope::<Hls<S>>(&source)
+        .map_err(crate::HlsError::from)?;
+    let hls_peer = Arc::new(HlsPeer::new(
+        activity,
+        config.initial_abr_mode,
+        cancel.clone(),
+    ));
+    let stream_peer = StreamPeer::register(
+        &config.downloader,
+        Arc::clone(&hls_peer) as Arc<dyn Peer>,
+        bus.clone(),
+        scope,
+    );
+    Ok(RegisteredPeer {
+        bus,
+        hls_peer,
+        stream_peer,
+    })
+}
 
 fn effective_look_ahead_segments<S>(config: &HlsConfig<S>) -> Option<usize>
 where
@@ -60,39 +166,17 @@ where
         let config = Arc::new(config);
         let stream_scope = CancelScope::new(config.cancel.clone());
         let cancel = stream_scope.token();
-
-        let bus = config
-            .bus
-            .clone()
-            .unwrap_or_else(|| EventBus::new(config.event_channel_capacity));
-
-        let downloader = config.downloader.clone();
-
-        let (evict_tx, evict_rx) = mpsc::unbounded_channel::<ResourceKey>();
-
-        let store = config.store.clone();
-        let source = AssetSource::Remote {
-            url: config.url.clone(),
-            discriminator: config.discriminator.clone(),
-        };
-        let scope = store
-            .scope::<Self>(&source)
-            .map_err(crate::HlsError::from)?;
-        let invalidation_guard = store.subscribe_eviction(Arc::from(scope.asset_root()), evict_tx);
-
         let playhead = Arc::new(PlayheadState::new());
         let activity_writer = ActivityWriter::new();
-        let hls_peer = Arc::new(HlsPeer::new(
-            activity_writer.reader(),
-            config.initial_abr_mode,
-            cancel.clone(),
-        ));
-        let stream_peer = StreamPeer::register(
-            &downloader,
-            Arc::clone(&hls_peer) as Arc<dyn Peer>,
-            bus.clone(),
-            scope,
-        );
+        let RegisteredPeer {
+            bus,
+            hls_peer,
+            stream_peer,
+        } = register_stream_peer(&config, activity_writer.reader(), &cancel)?;
+        let (evict_tx, evict_rx) = mpsc::unbounded_channel::<ResourceKey>();
+        let invalidation_guard = config
+            .store
+            .subscribe_eviction(Arc::from(stream_peer.scope().asset_root()), evict_tx);
 
         let (master, media_playlists) = load_playlists(&stream_peer, &bus, &config).await?;
 
@@ -109,6 +193,13 @@ where
             &master.variants[..],
             &media_playlists[..],
         ));
+        let duration = playlist_state.track_duration();
+        let protected = has_protected_content(&media_playlists);
+        playhead.set_duration(duration);
+        bus.publish(HlsEvent::PlaylistsLoaded {
+            duration,
+            has_protected_content: protected,
+        });
 
         let abr_variants: Vec<VariantInfo> = FromWithParams::build(&master, &media_playlists[..]);
         hls_peer.set_abr_variants(abr_variants);
@@ -118,8 +209,6 @@ where
             .await
             .map_err(SourceError::from)?;
         let look_ahead_segments = effective_look_ahead_segments(&config);
-
-        playhead.set_duration(playlist_state.track_duration());
 
         let signal = SizeSignal::new(
             Arc::new(kithara_platform::sync::CondvarGate::default()),
@@ -239,10 +328,15 @@ fn publish_playlist_error(bus: &EventBus, err: &crate::HlsError) {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::{
+        num::NonZeroUsize,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
+    use axum::{Router, routing::get};
     use kithara_assets::{AssetStore, StorageBackend};
-    use kithara_test_utils::kithara;
+    use kithara_platform::{sync::Notify, tokio::task::spawn};
+    use kithara_test_utils::{TestHttpServer, kithara};
     use url::Url;
 
     use super::*;
@@ -260,7 +354,7 @@ mod tests {
                     kithara_download::DownloaderConfig::for_client(kithara_net::HttpClient::new(
                         kithara_net::NetOptions::default(),
                         crate::test_pools::pools(),
-                        kithara_platform::CancelToken::never(),
+                        CancelToken::never(),
                     ));
                 #[cfg(not(target_arch = "wasm32"))]
                 let config = config.runtime(kithara_platform::tokio::runtime::Handle::current());
@@ -309,5 +403,203 @@ mod tests {
         config.ephemeral_cache_max_media_window = 2;
 
         assert_eq!(effective_look_ahead_segments(&config), Some(8));
+    }
+
+    struct HlsFixtureCounters {
+        master: AtomicUsize,
+        media: AtomicUsize,
+        key: AtomicUsize,
+        segment: AtomicUsize,
+    }
+
+    impl HlsFixtureCounters {
+        fn new() -> Self {
+            Self {
+                master: AtomicUsize::new(0),
+                media: AtomicUsize::new(0),
+                key: AtomicUsize::new(0),
+                segment: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn build_hls_test_config(
+        url: Url,
+        store: AssetStore<crate::test_pools::TestPools>,
+        bus: Option<EventBus>,
+    ) -> HlsConfig<crate::test_pools::TestPools> {
+        let downloader = kithara_download::Downloader::new(
+            kithara_download::DownloaderConfig::for_client(kithara_net::HttpClient::new(
+                kithara_net::NetOptions::default(),
+                crate::test_pools::pools(),
+                CancelToken::never(),
+            ))
+            .runtime(kithara_platform::tokio::runtime::Handle::current())
+            .build(),
+        );
+        HlsConfig::for_url(url)
+            .downloader(downloader)
+            .store(store)
+            .maybe_events(bus)
+            .pools(crate::test_pools::pools())
+            .build()
+    }
+
+    async fn spawn_hls_fixture(
+        encrypted: bool,
+        key_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> (TestHttpServer, Arc<HlsFixtureCounters>) {
+        let counters = Arc::new(HlsFixtureCounters::new());
+        let master_body =
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nmedia.m3u8\n";
+        let media_body = if encrypted {
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\"\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:1.5,\nseg1.ts\n#EXT-X-ENDLIST\n"
+        } else {
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n#EXTINF:1.5,\nseg1.ts\n#EXT-X-ENDLIST\n"
+        };
+
+        let c_master = Arc::clone(&counters);
+        let c_media = Arc::clone(&counters);
+        let c_key = Arc::clone(&counters);
+        let c_seg0 = Arc::clone(&counters);
+        let c_seg1 = Arc::clone(&counters);
+
+        let app = Router::new()
+            .route(
+                "/master.m3u8",
+                get(move || {
+                    let c = Arc::clone(&c_master);
+                    async move {
+                        c.master.fetch_add(1, Ordering::SeqCst);
+                        master_body
+                    }
+                }),
+            )
+            .route(
+                "/media.m3u8",
+                get(move || {
+                    let c = Arc::clone(&c_media);
+                    async move {
+                        c.media.fetch_add(1, Ordering::SeqCst);
+                        media_body
+                    }
+                }),
+            )
+            .route(
+                "/key.bin",
+                get(move || {
+                    let c = Arc::clone(&c_key);
+                    let gate = key_gate.clone();
+                    async move {
+                        c.key.fetch_add(1, Ordering::SeqCst);
+                        if let Some((seen, release)) = gate {
+                            seen.notify_one();
+                            release.notified().await;
+                        }
+                        vec![0x11_u8; 16]
+                    }
+                }),
+            )
+            .route(
+                "/seg0.ts",
+                get(move || {
+                    let c = Arc::clone(&c_seg0);
+                    async move {
+                        c.segment.fetch_add(1, Ordering::SeqCst);
+                        vec![0_u8; 188]
+                    }
+                }),
+            )
+            .route(
+                "/seg1.ts",
+                get(move || {
+                    let c = Arc::clone(&c_seg1);
+                    async move {
+                        c.segment.fetch_add(1, Ordering::SeqCst);
+                        vec![0_u8; 188]
+                    }
+                }),
+            );
+        (TestHttpServer::new(app).await, counters)
+    }
+
+    #[kithara::test(tokio)]
+    #[case::cleartext(false)]
+    #[case::aes128(true)]
+    async fn probe_metadata_resolves_duration_and_protection_without_fetching_keys_or_segments(
+        #[case] encrypted: bool,
+    ) {
+        let (server, counters) = spawn_hls_fixture(encrypted, None).await;
+        let capacity = NonZeroUsize::new(128).expect("test capacity must be non-zero");
+        let store = AssetStore::builder(crate::test_pools::pools())
+            .backend(StorageBackend::Memory)
+            .cache_capacity(capacity)
+            .build();
+        let config = build_hls_test_config(server.url("/master.m3u8"), store, None);
+
+        let metadata = Hls::<crate::test_pools::TestPools>::probe_metadata(config.clone())
+            .await
+            .expect("HLS probe_metadata must succeed");
+
+        assert_eq!(metadata.duration, Some(Duration::from_millis(3500)));
+        assert_eq!(metadata.has_protected_content, encrypted);
+        assert_eq!(counters.master.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.media.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.key.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.segment.load(Ordering::SeqCst), 0);
+
+        let _source = Hls::<crate::test_pools::TestPools>::create(config)
+            .await
+            .expect("HLS create reuses cached playlists");
+        assert_eq!(counters.master.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.media.load(Ordering::SeqCst), 1);
+    }
+
+    #[kithara::test(tokio)]
+    async fn hls_create_publishes_playlists_loaded_before_key_prefetch_completes() {
+        let key_seen = Arc::new(Notify::default());
+        let key_release = Arc::new(Notify::default());
+        let (server, _counters) = spawn_hls_fixture(
+            true,
+            Some((Arc::clone(&key_seen), Arc::clone(&key_release))),
+        )
+        .await;
+        let capacity = NonZeroUsize::new(128).expect("test capacity must be non-zero");
+        let store = AssetStore::builder(crate::test_pools::pools())
+            .backend(StorageBackend::Memory)
+            .cache_capacity(capacity)
+            .build();
+        let bus = EventBus::new(64);
+        let mut rx = bus.subscribe::<HlsEvent>();
+        let config = build_hls_test_config(server.url("/master.m3u8"), store, Some(bus));
+
+        let create_task =
+            spawn(async move { Hls::<crate::test_pools::TestPools>::create(config).await });
+
+        key_seen.notified().await;
+
+        let mut loaded_event = None;
+        while let Ok(envelope) = rx.try_recv() {
+            if let HlsEvent::PlaylistsLoaded {
+                duration,
+                has_protected_content,
+            } = envelope.event
+            {
+                loaded_event = Some((duration, has_protected_content));
+                break;
+            }
+        }
+        assert_eq!(
+            loaded_event,
+            Some((Some(Duration::from_millis(3500)), true)),
+            "PlaylistsLoaded must fire before AES key prefetch resolves"
+        );
+
+        key_release.notify_one();
+        let source = create_task
+            .await
+            .expect("create task joins")
+            .expect("Hls::create succeeds once key prefetch releases");
+        drop(source);
     }
 }

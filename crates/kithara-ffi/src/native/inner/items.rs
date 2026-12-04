@@ -16,6 +16,11 @@ impl NativeInner {
         })
     }
 
+    pub(crate) fn current_item(&self) -> Option<Arc<AudioPlayerItem>> {
+        let entry = self.queue.current()?;
+        self.items.lock().get(&entry.id).cloned()
+    }
+
     /// Registers `item` before `add` puts it into the queue: a load that
     /// fails at once reports its status while `add` is still returning, and
     /// the event bridge drops a status for an item it cannot find.
@@ -25,19 +30,15 @@ impl NativeInner {
         add: impl FnOnce() -> Result<(), FfiError>,
     ) -> Result<(), FfiError> {
         let id = item.track_id();
+        let initial_load = self.queue.is_empty();
         self.items.lock().insert(id, Arc::clone(item));
+        item.begin_insert(initial_load);
         if let Err(error) = add() {
             self.items.lock().remove(&id);
+            item.detach_from_queue();
             return Err(error);
         }
-        *item.inserted.lock() = true;
-        item.restart_bridge();
         Ok(())
-    }
-
-    pub(crate) fn current_item(&self) -> Option<Arc<AudioPlayerItem>> {
-        let entry = self.queue.current()?;
-        self.items.lock().get(&entry.id).cloned()
     }
 
     pub(crate) fn insert(
@@ -89,7 +90,7 @@ impl NativeInner {
                 reason: e.to_string(),
             })?;
         self.items.lock().remove(&id);
-        *item.inserted.lock() = false;
+        item.detach_from_queue();
         Ok(())
     }
 
@@ -98,9 +99,9 @@ impl NativeInner {
             tracing::warn!(%error, "the queue refused to clear and keeps its items");
             return;
         }
-        let mut items = self.items.lock();
-        for (_, item) in items.drain() {
-            *item.inserted.lock() = false;
+        let drained: Vec<_> = self.items.lock().drain().map(|(_, item)| item).collect();
+        for item in drained {
+            item.detach_from_queue();
         }
     }
 
@@ -123,20 +124,19 @@ impl NativeInner {
             tracks.get(idx - 1).map(|e| e.id)
         };
         let new_id = item.track_id();
-        self.queue
-            .insert_with_id(new_id, source, after_for_insert)
-            .map_err(|e| FfiError::InvalidArgument {
-                reason: e.to_string(),
-            })?;
+        self.enqueue(item, || {
+            self.queue
+                .insert_with_id(new_id, source, after_for_insert)
+                .map(|_| ())
+                .map_err(|e| FfiError::InvalidArgument {
+                    reason: e.to_string(),
+                })
+        })?;
         let _ = self.queue.remove(old_id);
-
-        {
-            let mut items = self.items.lock();
-            items.remove(&old_id);
-            items.insert(new_id, Arc::clone(item));
+        let removed = self.items.lock().remove(&old_id);
+        if let Some(old_item) = removed {
+            old_item.detach_from_queue();
         }
-        *item.inserted.lock() = true;
-        item.restart_bridge();
         Ok(())
     }
 

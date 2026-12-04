@@ -619,6 +619,18 @@ open class KitharaPlayer: KitharaPlayerProtocol, @unchecked Sendable {
         items().compactMap { _knownRepresentations[$0.ffiTrackId] as? T }
     }
 
+    /// Resolve item metadata (`durationSec`, `hasProtectedContent`,
+    /// `isPlayable`) using this player's asset store, downloader, auth headers,
+    /// and HLS AES key configuration.
+    public func load(_ item: KitharaPlayerItem) async -> ItemLoadResult {
+        await withCheckedContinuation { continuation in
+            let bridge = ItemLoadCallbackBridge { result in
+                continuation.resume(returning: result)
+            }
+            _inner.loadItem(item: item._inner, callback: bridge)
+        }
+    }
+
     /// Insert an item into the queue.
     ///
     /// - Parameters:

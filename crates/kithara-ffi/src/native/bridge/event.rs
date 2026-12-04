@@ -9,7 +9,7 @@ use kithara::{
         tokio::sync::broadcast,
     },
     play::{PlayerEvent, TimeControlStatus},
-    queue::{ItemEvent, QueueEvent},
+    queue::{ItemEvent, QueueEvent, TrackStatus},
 };
 
 use crate::{
@@ -25,10 +25,14 @@ use crate::{
 ///
 /// The event task and the time thread share one router, so both read the
 /// same current identity.
+#[derive(fieldwork::Fieldwork)]
+#[fieldwork(opt_in, with)]
 pub(crate) struct Router {
     current: Mutex<Option<TrackId>>,
     items: Arc<Mutex<ItemRegistry>>,
     observer: Arc<dyn PlayerObserver>,
+    #[field(with, option_set_some, vis = "pub(crate)")]
+    queue: Option<FfiQueueControl>,
 }
 
 impl Router {
@@ -44,6 +48,7 @@ impl Router {
             current: Mutex::new(None),
             items,
             observer,
+            queue: None,
         }
     }
 
@@ -94,6 +99,14 @@ impl Router {
             let Some(item) = self.items.lock().get(id).cloned() else {
                 return;
             };
+            if matches!(status, TrackStatus::Loaded)
+                && let Some(seconds) = self
+                    .queue
+                    .as_ref()
+                    .and_then(|queue| queue.track_duration_seconds(*id))
+            {
+                item.deliver_duration_if_unset(seconds);
+            }
             item.apply_track_status(&FfiTrackStatus::from(status.clone()));
         }
         if let Ok(ffi_event) = FfiPlayerEvent::try_from(event) {
