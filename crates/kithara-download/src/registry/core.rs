@@ -49,7 +49,7 @@ pub(crate) struct Registry {
     slots: Slots,
     cancelled: CancelledBatch,
     lane: SerialLane,
-    // Keep ownership across the downloader's cancellation select.
+    /// Keep ownership across the downloader's cancellation select.
     settling_cancellations: Option<LaneTask<()>>,
 }
 

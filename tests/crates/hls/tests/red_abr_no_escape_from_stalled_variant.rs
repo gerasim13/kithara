@@ -1,43 +1,6 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
-//! Regression: the on-device "track doesn't start" livelock.
-//!
-//! Field signature (two HE-AAC-v2 zvuk tracks): the reader parks right after
-//! the init segment, `current_variant` stays pinned at 0, and the bandwidth
-//! controller re-emits `Stay { BufferTooLowForUpSwitch }` on every tick while
-//! the switch never lands — a livelock.
-//!
-//! Root (codec-agnostic, upstream of the decoder): the active variant's first
-//! media segment is withheld, so `download_head` never advances and
-//! `buffer_ahead` is pinned at `0`. The ABR up-switch buffer-too-low gate then
-//! returns `Stay` on every tick even though the throughput estimate trivially
-//! justifies a faster variant — no decision, no pending switch, no escape. The
-//! gate's premise ("staying grows the buffer") is false for a variant that
-//! delivers nothing.
-//!
-//! Fix: the HLS stall detector (`on_slow` → slot SLOW flag →
-//! `segment_stalled_at_boundary`) flags the variant non-viable in `AbrState`
-//! (`mark_escape`); `evaluate()` then excludes it from candidacy and skips the
-//! buffer gate, producing an `EscapeStalled` up-switch that commits off the
-//! existing boundary path.
-//!
-//! Deterministic trigger: variant 0 (the `auto(0)` start variant) has its
-//! first media segment withheld far longer than the test budget while variants
-//! 1/2 stay instant and the playlists/init fetch fast — the cached-playlist /
-//! inflated-estimate shape that makes the controller want a higher variant
-//! immediately. A healthy player escapes to a faster variant and decodes audio.
-//!
-//! Two acceptance gates, both bus-independent (HLS abr/downloader events are
-//! published to a track-scoped child bus, not mirrored to `Audio::events()` in
-//! the direct-`Audio`/no-queue path, so a typed-event assertion cannot observe
-//! them here):
-//!   1. Functional: variant 0 / segment 0 never arrives, so decoding
-//!      `MIN_CHUNKS` is impossible WITHOUT switching to another variant.
-//!   2. Mechanism: the live `AbrState` leaves variant 0. With `buffer_ahead`
-//!      pinned at 0, the buffer-too-low gate bars every normal up-switch, so
-//!      the ONLY decision that can move off variant 0 is `EscapeStalled` —
-//!      `current_variant != 0` therefore pins the fix specifically.
 use std::num::NonZeroUsize;
 
 use kithara::{
