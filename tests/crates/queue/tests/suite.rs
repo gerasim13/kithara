@@ -30,6 +30,7 @@ mod remote_uri_downloader;
 mod select_after_eof;
 mod source_changes;
 mod track_switch_race;
+mod transient_failure_no_permanent_skip;
 mod user_simulation;
 
 mod live_radio;
