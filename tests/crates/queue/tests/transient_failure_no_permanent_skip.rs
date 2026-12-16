@@ -10,8 +10,10 @@ use kithara::{
     events::TrackId,
     hls::HlsConfigPatch,
     host::{HostConfig, HostSettings},
-    net::{HttpClient, NetOptions, RetryPolicy},
-    platform::{CancelToken, sync::Arc, time::Duration},
+    net::{HttpClient, NetError, NetOptions, RetryPolicy},
+    platform::{
+        CancelToken, sync::Arc, time::Duration, tokio::sync::broadcast::error::TryRecvError,
+    },
     play::{ResourceConfig, ResourceSrc},
     queue::{
         AdvanceReason, Queue, QueueConfig, QueueControl, QueueEvent, TrackSource, TrackStatus,
@@ -277,9 +279,24 @@ async fn transient_failure_does_not_kill_the_track(
                     error.can_answer_later(),
                     "the injected error must remain recoverable: {error}"
                 );
+                match outage {
+                    NetworkMode::Unavailable => assert!(
+                        matches!(error.cause(), NetError::Status { status, .. } if status.get() == 503),
+                        "HTTP outage must exhaust with HTTP 503, got: {error}"
+                    ),
+                    NetworkMode::TransportFailure => assert!(
+                        matches!(error.cause(), NetError::Network(_)),
+                        "transport outage must exhaust with NetError::Network, got: {error}"
+                    ),
+                    NetworkMode::Online => panic!("unexpected outage mode: Online"),
+                }
                 true
             }
-            TestEvent::Downloader(DownloaderEvent::FirstByte { status: 503, .. }) => !adaptive,
+            TestEvent::Downloader(DownloaderEvent::FirstByte {
+                request_id,
+                status: 503,
+                ..
+            }) => !adaptive && failed_requests.contains(request_id),
             _ => false,
         },
         Duration::from_secs(30),
@@ -324,7 +341,6 @@ async fn transient_failure_does_not_kill_the_track(
                 if from.get() == 0 && to.get() == 1 =>
             {
                 switched = true;
-                fetches[0].release();
                 continued
             }
             TestEvent::Queue(QueueEvent::CurrentTrackAdvance {
@@ -418,8 +434,6 @@ async fn transient_failure_does_not_kill_the_track(
             > goertzel_magnitude(&left, 440.0, SAMPLE_RATE),
         "the recovered track must render its sawtooth PCM rather than the other track's 440 Hz tone"
     );
-    fetches[0].release();
-    fetches[1].release();
 
     queue
         .run(move |q| q.select(fallback, Transition::None))
@@ -529,6 +543,8 @@ async fn finite_streams_publish_their_terminal_cause(
     queue.run(QueueControl::play).await;
     let mut attempts = [0; 2];
     let mut requests = HashSet::new();
+    let mut observed_refusal = false;
+    let mut max_position_ms = 0_u64;
     let mut advances = 0;
     let mut failures = 0;
     let mut ends = 0;
@@ -553,6 +569,11 @@ async fn finite_streams_publish_their_terminal_cause(
                         requests.insert(*request_id);
                     }
                 }
+                TestEvent::Downloader(DownloaderEvent::FirstByte {
+                    request_id, status, ..
+                }) if refusal == Some(*status) && requests.contains(request_id) => {
+                    observed_refusal = true;
+                }
                 TestEvent::Downloader(DownloaderEvent::RequestRetrying { request_id, .. })
                     if refusal.is_some() =>
                 {
@@ -560,6 +581,11 @@ async fn finite_streams_publish_their_terminal_cause(
                         !requests.contains(request_id),
                         "403 must not consume a retry loop"
                     );
+                }
+                TestEvent::Audio(AudioEvent::PlaybackProgress { position_ms, .. })
+                    if advances == 0 =>
+                {
+                    max_position_ms = max_position_ms.max(*position_ms);
                 }
                 TestEvent::Player(kithara::play::PlayerEvent::ItemDidPlayToEnd { item }) => {
                     assert_eq!(
@@ -607,26 +633,43 @@ async fn finite_streams_publish_their_terminal_cause(
         .run(QueueControl::tick)
         .await
         .expect("queue settles terminal receipts");
-    while let Ok(event) = events.try_recv() {
-        match event.event {
-            TestEvent::Queue(QueueEvent::CurrentTrackAdvance { id: Some(id), .. })
-                if id == next =>
-            {
-                advances += 1;
+    loop {
+        match events.try_recv() {
+            Ok(event) => match event.event {
+                TestEvent::Queue(QueueEvent::CurrentTrackAdvance { id: Some(id), .. })
+                    if id == next =>
+                {
+                    advances += 1;
+                }
+                TestEvent::Player(kithara::play::PlayerEvent::ItemDidPlayToEnd { item }) => {
+                    assert_eq!(
+                        item.id(),
+                        target,
+                        "EOF must identify the ending queue entry"
+                    );
+                    ends += 1;
+                }
+                TestEvent::Queue(QueueEvent::TrackLoadFailed { id, .. }) if id == target => {
+                    failures += 1;
+                }
+                _ => {}
+            },
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            Err(TryRecvError::Lagged(skipped)) => {
+                panic!("terminal event observer lagged by {skipped} events");
             }
-            TestEvent::Player(kithara::play::PlayerEvent::ItemDidPlayToEnd { item }) => {
-                assert_eq!(
-                    item.id(),
-                    target,
-                    "EOF must identify the ending queue entry"
-                );
-                ends += 1;
-            }
-            TestEvent::Queue(QueueEvent::TrackLoadFailed { id, .. }) if id == target => {
-                failures += 1;
-            }
-            _ => {}
         }
+    }
+    if refusal.is_some() {
+        assert!(
+            observed_refusal,
+            "permanent refusal case must observe the correlated HTTP status"
+        );
+    } else {
+        assert!(
+            max_position_ms >= 11_000,
+            "natural EOF must reach the 12s fixture end, stopped early at {max_position_ms}ms"
+        );
     }
     assert_eq!(advances, 1, "each terminal cause advances exactly once");
     assert_eq!(
