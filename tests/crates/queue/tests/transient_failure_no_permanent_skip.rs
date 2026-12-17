@@ -52,6 +52,8 @@ const LOOK_AHEAD_BYTES: u64 = 64 * 1024;
 const SAMPLE_RATE: u32 = 44_100;
 const PLAY_BEFORE_FAILURE_SECS: f64 = 1.0;
 const MIN_RECOVERY_PROGRESS_SECS: f64 = 5.0;
+// A skipped segment is a 3 s jump; consecutive progress reports sit far below this.
+const MAX_PROGRESS_STEP_MS: u64 = 1_500;
 
 struct Sources {
     server: PrivateTestServer,
@@ -324,6 +326,7 @@ async fn transient_failure_does_not_kill_the_track(
         .await
         .expect("a spent HTTP budget leaves recoverable work in the HLS plan");
     }
+    let mut recovery_events = queue.subscribe();
     drop(restore);
     if adaptive {
         fetches[1].release();
@@ -333,8 +336,10 @@ async fn transient_failure_does_not_kill_the_track(
     let mut skipped_to: Option<TrackId> = None;
     let mut switched = !adaptive;
     let mut continued = false;
+    let mut last_progress_ms: Option<u64> = None;
+    let mut max_step_ms = 0_u64;
     let outcome = wait_for_event(
-        &mut rx,
+        &mut recovery_events,
         "playback carrying on past the transient failure",
         |event| match event {
             TestEvent::Abr(AbrEvent::VariantApplied { from, to, .. })
@@ -362,6 +367,9 @@ async fn transient_failure_does_not_kill_the_track(
                 true
             }
             TestEvent::Audio(AudioEvent::PlaybackProgress { position_ms, .. }) => {
+                if let Some(last) = last_progress_ms.replace(*position_ms) {
+                    max_step_ms = max_step_ms.max(position_ms.abs_diff(last));
+                }
                 continued =
                     Duration::from_millis(*position_ms) >= Duration::from_secs_f64(recovery_target);
                 continued && switched
@@ -384,6 +392,11 @@ async fn transient_failure_does_not_kill_the_track(
         )
     });
 
+    assert!(
+        max_step_ms <= MAX_PROGRESS_STEP_MS,
+        "playback position jumped by {max_step_ms}ms across the failure and recovery; \
+         a recovered track must continue from the same media position without skipping"
+    );
     assert!(
         switched,
         "Auto must commit a variant switch after the recoverable fetch failure"

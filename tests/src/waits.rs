@@ -202,8 +202,9 @@ where
     })?
 }
 
-/// Wait for a matching event within `deadline`; lag is tolerated and a closed
-/// bus returns an error.
+/// Wait for a matching event within `deadline`; a lagged receiver or a closed
+/// bus returns an error, since a skipped event could be the one awaited or
+/// forbidden.
 #[kithara::flash(true)]
 pub async fn wait_for_event(
     rx: &mut EventReceiver<TestEvent>,
@@ -218,7 +219,10 @@ pub async fn wait_for_event(
                 Ok(ev) if pred(&ev.event) => {
                     return Ok(());
                 }
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Ok(_) => {}
+                Err(RecvError::Lagged(skipped)) => {
+                    return Err(format!("event receiver lagged by {skipped} before {what}"));
+                }
                 Err(RecvError::Closed) => return Err(format!("event bus closed before {what}")),
             }
         }
