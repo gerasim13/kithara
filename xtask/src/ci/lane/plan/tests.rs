@@ -651,7 +651,9 @@ fn mobile_closure_harness_and_compiled_deps_select_expected_checks() {
         "tests/bin/test_server.rs",
         "xtask/Cargo.toml",
         "xtask/build.rs",
-        "xtask/src/child/mod.rs",
+        "crates/kithara-devtools-context/src/process/mod.rs",
+        "crates/kithara-devtools-context/src/junit/xcresult.rs",
+        "crates/kithara-devtools-lease/src/lib.rs",
         "xtask/src/ci/lane/direct.rs",
         "xtask/src/ci/run.rs",
         "xtask/src/ci/verdict.rs",
@@ -688,7 +690,6 @@ fn mobile_closure_harness_and_compiled_deps_select_expected_checks() {
         "xtask/src/apple/command.rs",
         "xtask/src/ci/lane/nextest.rs",
         "xtask/src/ci/lane/tools.rs",
-        "xtask/src/ci/xcresult.rs",
     ];
 
     let ext = KitharaExt::load(&root()).unwrap();

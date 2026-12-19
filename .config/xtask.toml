@@ -148,6 +148,7 @@ lockbud_exclude = [
   "kithara-devtools",
   "kithara-devtools-arch",
   "kithara-devtools-context",
+  "kithara-devtools-lease",
   "kithara-devtools-idioms",
   "kithara-devtools-perf",
   "kithara-devtools-quality",
@@ -704,6 +705,7 @@ packages = ["kithara-devtools", "xtask"]
 packages = [
   "kithara-devtools",
   "kithara-devtools-context",
+  "kithara-devtools-lease",
   "kithara-devtools-test",
   "xtask",
 ]
@@ -815,6 +817,7 @@ cargo.exclude = [
   "kithara-devtools",
   "kithara-devtools-arch",
   "kithara-devtools-context",
+  "kithara-devtools-lease",
   "kithara-devtools-idioms",
   "kithara-devtools-perf",
   "kithara-devtools-quality",
@@ -1248,6 +1251,7 @@ cargo.packages = [
   "kithara-devtools",
   "kithara-devtools-arch",
   "kithara-devtools-context",
+  "kithara-devtools-lease",
   "kithara-devtools-idioms",
   "kithara-devtools-perf",
   "kithara-devtools-quality",
