@@ -31,16 +31,7 @@ pub fn two_deck_alignment_signal() -> Wave {
 
 /// HLS variants that share one click-track timeline for two-deck alignment.
 ///
-/// If `real_encoder` is true, the list is FLAC 768 kbps, AAC-LC 64 kbps,
-/// AAC-LC 256 kbps, and HE-AAC 64 kbps. Every variant uses encoder delay 0
-/// and an edit list.
-///
-/// If `real_encoder` is false, the list has three variants.
-/// FLAC 768 kbps has no gapless metadata.
-/// AAC-LC 64 kbps uses delay 2112 and an edit list.
-/// AAC-LC 256 kbps uses delay 2112 and no gapless metadata.
-///
-/// Trailing delay aligns each padded stream to the codec frame size.
+/// Select native encoder trims or controlled declared and undeclared padding.
 #[must_use]
 pub fn two_deck_alignment_inputs(real_encoder: bool) -> Vec<VariantInput> {
     let lanes: &[(AudioCodec, u64, u32, GaplessEncoding)] = if real_encoder {

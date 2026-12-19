@@ -17,7 +17,7 @@ use kithara::{
 use kithara_command::When;
 use kithara_integration_tests::{
     auto, kithara,
-    offline::{effect_reference::capture_slot, host::TapProbe},
+    offline::{capture::capture_slot, host::TapProbe},
 };
 use kithara_test_fixtures::variant_input::two_deck_alignment_inputs;
 use measurement::{ALIGNMENT_FRAMES, offset};
@@ -46,7 +46,6 @@ enum Scenario {
 struct Take {
     pcm: [Vec<f32>; 2],
     failures: Vec<String>,
-    variants: Vec<(usize, usize)>,
 }
 
 impl Take {
@@ -99,22 +98,10 @@ impl Take {
                 assert_eq!(probe.drops(), 0, "capture has no dropped frames");
             }
             let mut positions = Vec::new();
-            for (index, deck) in rig.decks.iter().enumerate() {
+            for deck in &rig.decks {
                 let snapshot = deck.read_snapshot().await;
                 assert_eq!(snapshot.len(), 1, "one selected track per deck");
-                let (track, slot) = &snapshot[0];
-                if index == 1
-                    && let Some(source) = slot.source
-                {
-                    let variant = source.variant_index.expect("HLS consumed variant");
-                    if self
-                        .variants
-                        .last()
-                        .is_none_or(|(_, previous)| *previous != variant)
-                    {
-                        self.variants.push((self.pcm[0].len() / 2 - count, variant));
-                    }
-                }
+                let (track, _) = &snapshot[0];
                 positions.push(
                     spec.frame_at(track.track.position)
                         .expect("reported content position maps to a frame"),
@@ -128,6 +115,31 @@ impl Take {
             }
             left -= count;
         }
+    }
+
+    fn consumed_variants(&self, rig: &mut ProductHarness) -> Vec<(usize, usize)> {
+        let geometry = rig
+            .captured_source_geometry(CASE, self.pcm[0].len() / 2)
+            .expect("complete native consumption coordinates for the take");
+        let mut recorder = rig.decoded[1].lock();
+        let decoded = recorder.view();
+        let mut variants = Vec::new();
+        for (frame, interval) in &geometry[1] {
+            let (chunk, _) = decoded
+                .chunk(interval.identity, interval.source.start())
+                .expect("consumed source identity resolves to decoded PCM");
+            let variant = chunk.variant_index.expect("decoded HLS variant");
+            if variants
+                .last()
+                .is_none_or(|(_, previous)| *previous != variant)
+            {
+                variants.push((
+                    usize::try_from(*frame).expect("capture-relative frame is nonnegative"),
+                    variant,
+                ));
+            }
+        }
+        variants
     }
 
     async fn window(
@@ -291,6 +303,7 @@ async fn run_row(
                 .current_abr_handle()
                 .expect("deck B HLS quality handle");
             let mut events = rig.decks[1].subscribe::<AbrEvent>();
+            let auto_start = take.pcm[0].len() / 2;
             handle
                 .set_mode(auto(pair[1]))
                 .expect("automatic quality on B");
@@ -321,6 +334,16 @@ async fn run_row(
                 changes >= 2,
                 "throttled Auto must apply several transitions; observed {changes}"
             );
+            let automatic_variants = take.consumed_variants(&mut rig);
+            let consumed_changes = automatic_variants
+                .iter()
+                .skip(1)
+                .filter(|(at, _)| *at >= auto_start)
+                .count();
+            assert!(
+                consumed_changes >= 2,
+                "at least two transitions must reach sounding PCM inside Auto from frame {auto_start}: {automatic_variants:?}"
+            );
             let selected = handle
                 .current_variant_index()
                 .expect("automatic selected variant");
@@ -335,11 +358,6 @@ async fn run_row(
             )
             .await;
             assert_consumed(&rig, pair[0], selected).await;
-            assert!(
-                take.variants.len() >= 3,
-                "at least two automatic transitions must reach sounding PCM: {:?}",
-                take.variants
-            );
         }
         Scenario::Tempo => {
             rig.set_tempo(CASE, 120.0 * 1.08, true).await;
@@ -357,7 +375,12 @@ async fn run_row(
             }
         }
     }
-    for (index, (at, variant)) in take.variants.clone().into_iter().enumerate().skip(1) {
+    for (index, (at, variant)) in take
+        .consumed_variants(&mut rig)
+        .into_iter()
+        .enumerate()
+        .skip(1)
+    {
         let end = take.pcm[0].len() / 2;
         if at < RATE || at + RATE > end {
             take.failures.push(format!(

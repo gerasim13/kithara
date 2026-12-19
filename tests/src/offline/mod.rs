@@ -4,6 +4,8 @@
     not(target_os = "ios")
 ))]
 mod app;
+#[cfg(all(feature = "all", not(target_arch = "wasm32")))]
+pub mod capture;
 #[cfg(not(target_arch = "wasm32"))]
 mod disk_queue;
 pub mod host;

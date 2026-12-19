@@ -1315,7 +1315,7 @@ impl DecodedCapture {
     }
 
     /// The accepted decoded chunk covering `frame` of the identified source.
-    pub(super) fn chunk(
+    pub(in super::super) fn chunk(
         &self,
         info: consumed::SourceIdentity,
         frame: u64,
