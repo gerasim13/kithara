@@ -39,8 +39,8 @@ use crate::{
     DeckId,
     api::Tap,
     rt::{
-        LimiterNode, LimiterReduction, MasterNode, MetronomeNode, SendNode, SessionLimiter,
-        SessionOutput,
+        GraphicEqNode, LimiterNode, LimiterReduction, MasterNode, MetronomeNode, SendNode,
+        SessionLimiter, SessionOutput,
     },
     session::context::{FxActivationInit, SessionGraph},
     settings::HostSettings,
@@ -127,6 +127,7 @@ struct RootSnapshot {
     grid: BeatGridSnapshot,
     output_device: crate::OutputDeviceSnapshot,
     settings: HostSettings,
+    master_eq_peaks: Option<[f32; 10]>,
 }
 
 /// What the session last published: its decks, grid and settings, and the
@@ -149,6 +150,7 @@ impl RootView {
                 grid: root.grid.clone(),
                 output_device: crate::OutputDeviceSnapshot::default(),
                 settings,
+                master_eq_peaks: None,
             })),
             output: SessionOutputView::new(settings.sample_rate()),
             reduction: LimiterReduction::default(),
@@ -159,6 +161,11 @@ impl RootView {
     /// read, in positive decibels; zero when it applied none or is off.
     pub(crate) fn take_limiter_reduction(&self) -> f32 {
         self.reduction.take()
+    }
+
+    /// Ten post-gain peaks from the last observed EQ block, absent while bypassed.
+    pub(crate) fn master_eq_peaks(&self) -> Option<[f32; 10]> {
+        self.root.load().master_eq_peaks
     }
 
     pub(crate) fn output_device(&self) -> crate::OutputDeviceSnapshot {
@@ -182,12 +189,14 @@ impl RootView {
         stream_shape: Option<StreamShape>,
         sample_rate: SessionSampleRate,
         output_device: &crate::OutputDeviceSnapshot,
+        master_eq_peaks: Option<[f32; 10]>,
     ) {
         {
             let snapshot = self.root.load();
             if snapshot.settings != settings
                 || snapshot.grid != root.grid
                 || snapshot.output_device != *output_device
+                || snapshot.master_eq_peaks != master_eq_peaks
             {
                 let next = RootSnapshot {
                     applied: snapshot.applied,
@@ -196,6 +205,7 @@ impl RootView {
                     grid: root.grid.clone(),
                     output_device: output_device.clone(),
                     settings,
+                    master_eq_peaks,
                 };
                 drop(snapshot);
                 self.root.store(Arc::new(next));
@@ -216,6 +226,7 @@ impl RootView {
             grid: snapshot.grid.clone(),
             output_device: snapshot.output_device.clone(),
             settings: snapshot.settings,
+            master_eq_peaks: snapshot.master_eq_peaks,
         };
         drop(snapshot);
         self.root.store(Arc::new(next));
@@ -233,6 +244,7 @@ impl RootView {
             grid: snapshot.grid.clone(),
             output_device: snapshot.output_device.clone(),
             settings: snapshot.settings,
+            master_eq_peaks: snapshot.master_eq_peaks,
         };
         drop(snapshot);
         self.root.store(Arc::new(next));
@@ -615,7 +627,20 @@ impl<T, S> SessionState<T, S> {
             stream_shape(self),
             sample_rate(self),
             &self.output_device,
+            self.master_eq_peaks(),
         );
+    }
+
+    fn master_eq_peaks(&self) -> Option<[f32; 10]> {
+        if self.output_phase != OutputPhase::Running
+            || !self.settings.config().master_eq().enabled()
+        {
+            return None;
+        }
+        self.transport_observation
+            .as_ref()?
+            .output_buffer()
+            .master_eq_peaks()
     }
 
     /// Puts every batch the owner staged on the transport's ring.
@@ -882,7 +907,13 @@ where
 {
     let master_id = add_graph_node(ctx, MasterNode)?;
     added.push(master_id);
-    let mut session_id = master_id;
+    let eq_id = add_graph_node(ctx, GraphicEqNode)?;
+    added.push(eq_id);
+    ctx.connect(eq_id, master_id, &[(0, 0), (1, 1)], false)
+        .map_err(|error| {
+            SessionError::Graph(format!("connect graphic EQ to ducking failed: {error}"))
+        })?;
+    let mut session_id = eq_id;
     for node in chain.into_iter().rev() {
         let node_id = add_graph_node(ctx, node)?;
         added.push(node_id);
@@ -974,7 +1005,7 @@ mod tests {
         let output_rate = SessionSampleRate::new(None, rate.get());
         let output_device = OutputDeviceSnapshot::default();
         let original = view.root.load_full();
-        view.publish(&root, settings, None, output_rate, &output_device);
+        view.publish(&root, settings, None, output_rate, &output_device, None);
         view.publish_decks(std::iter::empty());
         assert!(Arc::ptr_eq(&original, &view.root.load_full()));
         view.publish(
@@ -983,12 +1014,20 @@ mod tests {
             None,
             SessionSampleRate::new(Some(48_000), 48_000),
             &output_device,
+            None,
         );
         assert!(Arc::ptr_eq(&original, &view.root.load_full()));
         assert_eq!(view.output.get().sample_rate.measured, Some(48_000));
 
         let changed_settings = HostSettings::builder().sample_rate(rate).build();
-        view.publish(&root, changed_settings, None, output_rate, &output_device);
+        view.publish(
+            &root,
+            changed_settings,
+            None,
+            output_rate,
+            &output_device,
+            None,
+        );
         let configured = view.root.load_full();
         assert!(!Arc::ptr_eq(&original, &configured));
         assert_eq!(configured.settings, changed_settings);
@@ -1004,7 +1043,14 @@ mod tests {
             rate,
             SessionEpoch::new(1),
         );
-        view.publish(&root, changed_settings, None, output_rate, &output_device);
+        view.publish(
+            &root,
+            changed_settings,
+            None,
+            output_rate,
+            &output_device,
+            None,
+        );
         let rerouted = view.root.load_full();
         assert!(!Arc::ptr_eq(&configured, &rerouted));
         assert_eq!(rerouted.grid.stamp(), root.grid().stamp());
@@ -1027,7 +1073,14 @@ mod tests {
             assert_eq!(published.grid.stamp(), root.grid().stamp());
             assert_eq!(published.settings, changed_settings);
             view.publish_decks(ids.iter().copied());
-            view.publish(&root, changed_settings, None, output_rate, &output_device);
+            view.publish(
+                &root,
+                changed_settings,
+                None,
+                output_rate,
+                &output_device,
+                None,
+            );
             assert!(Arc::ptr_eq(&published, &view.root.load_full()));
             previous = published;
         }

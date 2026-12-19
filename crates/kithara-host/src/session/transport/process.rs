@@ -20,7 +20,7 @@ use super::{
 };
 use crate::{
     api::{SessionTransportSnapshot, Tempo, TransportRevision},
-    rt::{AppliedSpans, Span, put_applied_spans, take_applied_spans},
+    rt::{AppliedSpans, Span, applied_spans, put_applied_spans, take_applied_spans},
     session::{
         activity::OutputActivity,
         queue::{HostPart, HostProtocol},
@@ -47,6 +47,7 @@ pub(crate) struct TransportState {
     snapshot: Option<SessionTransportSnapshot>,
     session_grid: SessionGridGeneration,
     activity: Option<OutputActivity>,
+    master_eq_peaks: Option<[f32; 10]>,
 }
 
 /// What one due batch leaves behind once every command of it applied.
@@ -116,13 +117,17 @@ pub(crate) fn converge_transport_restart(
     result
 }
 
-fn publish_observation(store: &mut ProcStore) -> Result<(), TransportProcessError> {
+pub(super) fn publish_observation(store: &mut ProcStore) -> Result<(), TransportProcessError> {
     let observation = {
         let state = store
             .try_get::<TransportState>()
             .ok_or(TransportProcessError::MissingState)?;
         let mut observation = TransportObservation::new(state.snapshot, state.session_grid);
         observation.activity = state.activity;
+        observation.master_eq_peaks = applied_spans(store, 0)
+            .and_then(|spans| spans.last())
+            .filter(|(_, span)| span.settings().master_eq().enabled())
+            .and(state.master_eq_peaks);
         observation
     };
     store
@@ -130,6 +135,13 @@ fn publish_observation(store: &mut ProcStore) -> Result<(), TransportProcessErro
         .ok_or(TransportProcessError::MissingObservation)?
         .write(observation);
     Ok(())
+}
+
+/// The graphic EQ is the sole writer of the session's measured band peaks.
+pub(crate) fn report_graphic_eq(store: &mut ProcStore, peaks: Option<[f32; 10]>) {
+    if let Some(state) = store.try_get_mut::<TransportState>() {
+        state.master_eq_peaks = peaks;
+    }
 }
 
 impl TransportState {
@@ -147,6 +159,7 @@ impl TransportState {
             revision: TransportRevision::first(),
             snapshot: None,
             activity: None,
+            master_eq_peaks: None,
         }
     }
 
@@ -432,6 +445,7 @@ impl TransportState {
         spans.current.anchor = None;
         self.boundary = None;
         self.activity = None;
+        self.master_eq_peaks = None;
         generation
     }
 
@@ -499,6 +513,7 @@ impl TransportState {
                 }
                 HostSettingsChange::SampleRate(_)
                 | HostSettingsChange::Metronome(_)
+                | HostSettingsChange::MasterEq(_)
                 | HostSettingsChange::Ducking(_)
                 | HostSettingsChange::LimiterCeiling(_)
                 | HostSettingsChange::LimiterEnabled(_) => {

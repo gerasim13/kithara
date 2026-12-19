@@ -87,8 +87,8 @@ pub(crate) const MAX_SAMPLE_RATE_CEILING: NonZeroU32 = match NonZeroU32::new(768
     None => unreachable!(),
 };
 
-/// Nodes of the session output chain: master, limiter, metronome and inbox return.
-pub(crate) const SESSION_OUTPUT_NODES: usize = 4;
+/// Nodes of the session output chain: graphic EQ, master, limiter, metronome and inbox return.
+pub(crate) const SESSION_OUTPUT_NODES: usize = 5;
 
 #[cfg(test)]
 pub(crate) const GRAPH_BLOCK_FRAMES: usize = 128;

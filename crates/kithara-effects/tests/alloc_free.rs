@@ -8,7 +8,10 @@ use kithara_effects::{
     Ceiling, DeckEffect, FxParamChange, GainDb, LimiterConfig, LimiterControls, LookaheadMs,
     PeakLimiter,
     chorus::{BaseDelay, Chorus, ChorusConfig, Depth, Rate, StereoPhase},
-    eq::{EqConfig, EqLayout, StereoEq, generate_log_spaced_bands},
+    eq::{
+        EqConfig, EqLayout, GraphicEq, GraphicEqConfig, GraphicEqPreset, StereoEq,
+        generate_log_spaced_bands,
+    },
     glue_compressor::{GlueCompressor, GlueCompressorConfig, GlueCompressorParam},
     phaser::{self, Phaser, PhaserConfig},
     reverb::{Decay, Reverb, ReverbConfig, Width},
@@ -489,6 +492,32 @@ fn glue_compressor_process_controls_reset_tail_and_retune_never_allocate() {
                 DeckEffect::process(&mut effect, [&silence, &silence], [&mut left, &mut right]);
                 effect.reset();
                 assert!(effect.tail_exhausted());
+            }
+        }
+    });
+}
+
+#[kithara::test(native)]
+fn graphic_eq_process_recall_bypass_reset_and_retune_never_allocate() {
+    let rate = NonZeroU32::new(48_000).unwrap();
+    let mut eq = GraphicEq::new(rate).unwrap();
+    let presets = [
+        GraphicEqPreset::Flat.config(),
+        GraphicEqPreset::Rock.config(),
+        GraphicEqPreset::Speech.config(),
+        GraphicEqConfig::default(),
+    ];
+    let (mut left, mut right) = ([0.25; 513], [-0.5; 513]);
+    assert_no_alloc(|| {
+        for rate in [44_100, 48_000, 96_000] {
+            eq.retune(NonZeroU32::new(rate).unwrap()).unwrap();
+            for config in presets {
+                eq.configure(config).unwrap();
+                for frames in [0, 1, 17, 256, 513] {
+                    eq.process(&mut left[..frames], &mut right[..frames])
+                        .unwrap();
+                }
+                eq.reset();
             }
         }
     });

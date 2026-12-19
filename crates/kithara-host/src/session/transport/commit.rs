@@ -92,6 +92,8 @@ pub(crate) struct TransportObservation {
     session_grid: SessionGridGeneration,
     #[field(get, copy)]
     pub(super) activity: Option<OutputActivity>,
+    #[field(get, copy)]
+    pub(super) master_eq_peaks: Option<[f32; 10]>,
 }
 
 impl TransportObservation {
@@ -103,6 +105,7 @@ impl TransportObservation {
             snapshot,
             session_grid,
             activity: None,
+            master_eq_peaks: None,
         }
     }
 }

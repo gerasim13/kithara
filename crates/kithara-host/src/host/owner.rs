@@ -300,6 +300,10 @@ impl<S, O: HostOwner<S>> Host<S, O> {
             #[must_use]
             #[call(sample_rate)]
             pub fn output_sample_rate(&self) -> SessionSampleRate;
+            /// Ten post-gain master EQ peaks from the last observed block.
+            /// Absent while bypassed or without a running output route.
+            #[must_use]
+            pub fn master_eq_peaks(&self) -> Option<[f32; 10]>;
             /// The deepest gain reduction the session limiter applied since the last call, in positive decibels.
             /// Zero when none applied, off, or silent. Each call starts the next interval.
             #[must_use]

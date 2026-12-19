@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use kithara_config::Config;
-use kithara_effects::{Ceiling, LimiterConfig};
+use kithara_effects::{Ceiling, LimiterConfig, eq::GraphicEqConfig};
 use kithara_signal::SessionFrame;
 use kithara_sync::{SessionBeat, TempoStep, TempoTrajectory};
 use num_traits::AsPrimitive;
@@ -41,6 +41,9 @@ pub struct HostSettings {
     /// How the Host metronome sounds, switched off unless changed.
     #[config(nested, live, builder(default))]
     metronome: MetronomeConfig,
+    /// Complete graphic EQ setting after the fixed master chain, bypassed by default.
+    #[config(live, builder(default))]
+    master_eq: GraphicEqConfig,
     /// How far the whole session output is lowered under a competing sound,
     /// not at all unless changed.
     #[config(live, builder(default))]

@@ -1,6 +1,7 @@
 mod band;
 mod config;
 mod error;
+mod graphic;
 mod isolator;
 mod stereo;
 
@@ -9,8 +10,12 @@ pub use band::{
 };
 pub use config::EqConfig;
 pub use error::EqError;
+pub use graphic::{GRAPHIC_EQ_CENTRES, GraphicEq, GraphicEqConfig, GraphicEqPreset};
 pub use isolator::IsolatorEq;
 pub use stereo::{EqLayout, GainShapeError, StereoEq};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod graphic_tests;

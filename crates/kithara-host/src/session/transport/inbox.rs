@@ -182,6 +182,9 @@ impl AudioNodeProcessor for SessionInboxReturnNode {
                 let _ = extra.logger.try_error(error.message());
             }
         }
+        if let Err(error) = super::process::publish_observation(&mut extra.store) {
+            let _ = extra.logger.try_error(error.message());
+        }
         ProcessStatus::Bypass
     }
 }

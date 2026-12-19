@@ -1,6 +1,7 @@
 pub(crate) use kithara_effects::node::LimiterNode;
 pub(crate) use kithara_render::{MAX_FX_UNITS, PlayerNode, SendNode};
 
+mod graphic_eq;
 mod limiter;
 mod master;
 mod metronome;
@@ -8,6 +9,7 @@ mod output;
 pub(crate) mod spans;
 mod tap;
 
+pub(crate) use graphic_eq::GraphicEqNode;
 pub(crate) use limiter::{LimiterReduction, SessionLimiter};
 pub(crate) use master::MasterNode;
 pub(crate) use metronome::MetronomeNode;

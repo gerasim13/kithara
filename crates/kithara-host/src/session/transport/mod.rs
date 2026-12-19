@@ -17,4 +17,4 @@ pub use event::TransportEvent;
 pub(crate) use inbox::OfflineInbox;
 pub(crate) use inbox::SessionInboxReturnNode;
 pub(crate) use node::{install, install_fx};
-pub(crate) use process::TransportState;
+pub(crate) use process::{TransportState, report_graphic_eq};
