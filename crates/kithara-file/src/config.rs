@@ -58,10 +58,15 @@ where
     #[config(value, builder(default = Duration::from_millis(10)), patch(humantime))]
     pub(crate) tmp_claim_poll_interval: Duration,
     /// Event bus (optional - if not given, one is created internally).
-    #[config(skip = "transferred to the file event bus", builder(name = events), patch(skip))]
+    #[config(
+        skip = "transferred to the file event bus",
+        builder(name = events),
+        patch(skip),
+        get(ref)
+    )]
     pub(crate) bus: Option<EventBus>,
     /// Cancellation token for graceful shutdown.
-    #[config(skip = "composed into the file cancel scope", patch(skip))]
+    #[config(skip = "composed into the file cancel scope", patch(skip), get(ref))]
     pub(crate) cancel: Option<CancelToken>,
     /// Optional cache discriminator.
     #[config(skip = "transferred to the asset scope", patch(skip))]
@@ -69,7 +74,8 @@ where
     /// Required for remote sources; ignored for local files.
     #[config(
         skip = "retained downloader handle has no patch representation",
-        patch(skip)
+        patch(skip),
+        get(ref)
     )]
     #[debug(skip)]
     pub(crate) downloader: Option<Downloader>,
