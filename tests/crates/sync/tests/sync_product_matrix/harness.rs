@@ -1193,6 +1193,20 @@ impl ProductHarness {
             }),
         );
         eprintln!("NATIVE_CAPTURE_ORIGIN first_frame={start} end_frame={end} frames={frames}");
+        self.source_geometry_from_events(case, frames, &events)
+    }
+
+    /// Project a native tape without writing capture artifacts.
+    pub(super) fn source_geometry_from_events(
+        &self,
+        case: SyncCase,
+        frames: usize,
+        events: &[usdt_trace::ProbeEvent],
+    ) -> Result<Vec<std::collections::BTreeMap<i64, super::consumed::Interval>>, String> {
+        let end = i64::try_from(self.output_frames).map_err(|error| error.to_string())?;
+        let start = end
+            .checked_sub(i64::try_from(frames).map_err(|error| error.to_string())?)
+            .ok_or_else(|| "capture source window underflows".to_owned())?;
         self.decks
             .iter()
             .map(|deck| {
@@ -1200,7 +1214,7 @@ impl ProductHarness {
                     .current()
                     .ok_or_else(|| "capture lost its requested item".to_owned())?
                     .id;
-                super::consumed::Capture::from_events(u64::from(item), case.sample_rate, &events)?
+                super::consumed::Capture::from_events(u64::from(item), case.sample_rate, events)?
                     .trajectory(start..end)?
                     .into_iter()
                     .map(|(frame, interval)| {

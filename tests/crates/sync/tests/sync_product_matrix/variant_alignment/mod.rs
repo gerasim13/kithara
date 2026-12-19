@@ -1,7 +1,7 @@
 mod ladder;
 mod measurement;
 
-use std::{num::NonZeroU32, panic::AssertUnwindSafe};
+use std::{collections::BTreeMap, num::NonZeroU32, panic::AssertUnwindSafe};
 
 use futures::FutureExt;
 use kithara::{
@@ -18,6 +18,8 @@ use kithara_command::When;
 use kithara_integration_tests::{
     auto, kithara,
     offline::{capture::capture_slot, host::TapProbe},
+    source_geometry::Interval,
+    usdt_trace,
 };
 use kithara_test_fixtures::variant_input::two_deck_alignment_inputs;
 use measurement::{ALIGNMENT_FRAMES, offset};
@@ -117,14 +119,14 @@ impl Take {
         }
     }
 
-    fn consumed_variants(&self, rig: &mut ProductHarness) -> Vec<(usize, usize)> {
-        let geometry = rig
-            .captured_source_geometry(CASE, self.pcm[0].len() / 2)
-            .expect("complete native consumption coordinates for the take");
+    fn consumed_variants(
+        rig: &ProductHarness,
+        geometry: &BTreeMap<i64, Interval>,
+    ) -> Vec<(usize, usize)> {
         let mut recorder = rig.decoded[1].lock();
         let decoded = recorder.view();
         let mut variants = Vec::new();
-        for (frame, interval) in &geometry[1] {
+        for (frame, interval) in geometry {
             let (chunk, _) = decoded
                 .chunk(interval.identity, interval.source.start())
                 .expect("consumed source identity resolves to decoded PCM");
@@ -334,7 +336,12 @@ async fn run_row(
                 changes >= 2,
                 "throttled Auto must apply several transitions; observed {changes}"
             );
-            let automatic_variants = take.consumed_variants(&mut rig);
+            let (events, overflowed) = usdt_trace::recorded();
+            assert!(!overflowed, "Auto requires complete native observations");
+            let geometry = rig
+                .source_geometry_from_events(CASE, take.pcm[0].len() / 2, &events)
+                .expect("native consumption coordinates while Auto is active");
+            let automatic_variants = Take::consumed_variants(&rig, &geometry[1]);
             let consumed_changes = automatic_variants
                 .iter()
                 .skip(1)
@@ -375,8 +382,10 @@ async fn run_row(
             }
         }
     }
-    for (index, (at, variant)) in take
-        .consumed_variants(&mut rig)
+    let geometry = rig
+        .captured_source_geometry(CASE, take.pcm[0].len() / 2)
+        .expect("complete native consumption coordinates for the take");
+    for (index, (at, variant)) in Take::consumed_variants(&rig, &geometry[1])
         .into_iter()
         .enumerate()
         .skip(1)
