@@ -9,11 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use kithara_devtools::{
-    Ctx,
-    common::tools::ToolsConfig,
-    lease::{self, Lease},
-};
+use kithara_devtools::{Ctx, common::tools::ToolsConfig, lease::Lease};
 use regex::Regex;
 use serde::Deserialize;
 use tracing::warn;
@@ -397,7 +393,7 @@ fn clear_derived_data_contents(derived: &FsPath) -> Result<()> {
         let entry =
             entry.with_context(|| format!("read DerivedData entry in {}", derived.display()))?;
         let name = entry.file_name();
-        if name == OsStr::new(lease::FILE) || name == OsStr::new(lease::HEARTBEAT) {
+        if name == OsStr::new(xtask::lease::FILE) || name == OsStr::new(xtask::lease::HEARTBEAT) {
             continue;
         }
         stale.push(entry.path());
@@ -447,7 +443,8 @@ pub(super) fn prepare_derived_data(process: &Process) -> Result<PreparedDerivedD
     }
     let lease = if layout.lease_sibling {
         Some(
-            lease::hold(&layout.path)
+            xtask::lease::PROTOCOL
+                .hold(&layout.path)
                 .with_context(|| format!("lease DerivedData at {}", layout.path.display()))?,
         )
     } else {
@@ -1462,14 +1459,14 @@ exit "${PROBE_XCODE_STATUS:-0}"
         let stale_pcm = module_cache.join("stale.pcm");
         fs::create_dir_all(&module_cache).unwrap();
         fs::write(&stale_pcm, "poisoned").unwrap();
-        let parent_lease = lease::hold(&derived).unwrap();
+        let parent_lease = xtask::lease::PROTOCOL.hold(&derived).unwrap();
 
         let prepared = prepare_derived_data(&process).unwrap();
         let marker = derived.join(consts::APPLE_DERIVED_DATA_ROOT_MARKER);
         let expected_marker = format!("{}\n", derived.display());
         assert!(!stale_pcm.exists());
         assert_eq!(fs::read_to_string(&marker).unwrap(), expected_marker);
-        assert!(lease::evict(&derived).unwrap().is_none());
+        assert!(xtask::lease::PROTOCOL.evict(&derived).unwrap().is_none());
         drop(prepared);
 
         let fresh_pcm = module_cache.join("fresh.pcm");
@@ -1483,9 +1480,9 @@ exit "${PROBE_XCODE_STATUS:-0}"
         let prepared = prepare_derived_data(&process).unwrap();
         assert!(!fresh_pcm.exists());
         assert_eq!(fs::read_to_string(&marker).unwrap(), expected_marker);
-        assert!(lease::evict(&derived).unwrap().is_none());
+        assert!(xtask::lease::PROTOCOL.evict(&derived).unwrap().is_none());
         drop((prepared, parent_lease));
-        assert!(lease::evict(&derived).unwrap().is_some());
+        assert!(xtask::lease::PROTOCOL.evict(&derived).unwrap().is_some());
     }
 
     #[cfg(unix)]
@@ -1545,7 +1542,7 @@ exit "${PROBE_XCODE_STATUS:-0}"
                 .collect();
             entries.sort();
             let expected_entries: &[&str] = if leased {
-                &[consts::APPLE_DERIVED_DATA_ROOT_MARKER, lease::FILE]
+                &[consts::APPLE_DERIVED_DATA_ROOT_MARKER, xtask::lease::FILE]
             } else {
                 &[consts::APPLE_DERIVED_DATA_ROOT_MARKER]
             };
@@ -1592,9 +1589,14 @@ exit "${PROBE_XCODE_STATUS:-0}"
                 .join(consts::APPLE_DERIVED_DATA_DIR)
                 .exists()
         );
-        assert!(lease::evict(prepared.path()).unwrap().is_none());
+        assert!(
+            xtask::lease::PROTOCOL
+                .evict(prepared.path())
+                .unwrap()
+                .is_none()
+        );
         drop(prepared);
-        assert!(lease::evict(&expected).unwrap().is_some());
+        assert!(xtask::lease::PROTOCOL.evict(&expected).unwrap().is_some());
 
         let external = base.join("external-rx");
         fs::create_dir_all(&external).unwrap();

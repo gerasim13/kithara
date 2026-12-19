@@ -413,7 +413,7 @@ fn evict(entry: &CacheEntry) -> Result<u64> {
 }
 
 fn fence_entry(path: &Path) -> Result<Option<lease::Eviction>> {
-    match lease::evict(path) {
+    match xtask::lease::PROTOCOL.evict(path) {
         Ok(None) => {
             info!(path = %path.display(), "keeping the build directory a job took after the scan");
             Ok(None)
@@ -446,10 +446,10 @@ fn taken_below(entry: &Path) -> Result<bool> {
     let levels = levels(entry, consts::LEASE_DEPTH)?;
     Ok(levels
         .iter()
-        .any(|dir| heartbeat_is_fresh(&dir.join(lease::HEARTBEAT)))
+        .any(|dir| heartbeat_is_fresh(&dir.join(xtask::lease::HEARTBEAT)))
         || levels[1..]
             .iter()
-            .any(|dir| lock_is_held(&dir.join(lease::FILE))))
+            .any(|dir| lock_is_held(&dir.join(xtask::lease::FILE))))
 }
 
 /// Temporary path for `entry` before removal. Uses a unique hidden name in the
@@ -476,7 +476,7 @@ fn remove_aside(aside: &Path) -> Result<()> {
     for child in listing {
         let child = child
             .with_context(|| format!("reading an entry in build cache {}", aside.display()))?;
-        if child.file_name() == lease::FILE {
+        if child.file_name() == xtask::lease::FILE {
             continue;
         }
         let path = child.path();
@@ -487,7 +487,7 @@ fn remove_aside(aside: &Path) -> Result<()> {
         };
         removed.with_context(|| format!("removing build cache {}", path.display()))?;
     }
-    still_there(fs::remove_file(aside.join(lease::FILE)))
+    still_there(fs::remove_file(aside.join(xtask::lease::FILE)))
         .with_context(|| format!("removing the lease of {}", aside.display()))?;
     still_there(fs::remove_dir(aside))
         .with_context(|| format!("removing build cache {}", aside.display()))?;
@@ -497,7 +497,7 @@ fn remove_aside(aside: &Path) -> Result<()> {
 /// Removes what an eviction that died midway moved aside, unless the eviction
 /// is still running and holds its lease.
 fn remove_leftover(aside: &Path) -> Result<()> {
-    let lease_file = aside.join(lease::FILE);
+    let lease_file = aside.join(xtask::lease::FILE);
     let file = match OpenOptions::new().read(true).write(true).open(&lease_file) {
         Ok(file) => file,
         // The lease goes last, so what is left is the empty directory, which
@@ -561,8 +561,8 @@ fn candidate_entries(target_dir: &Path, preserved_roots: &[PathBuf]) -> Result<C
             .any(|root| root.starts_with(directory))
     };
     if preserves(target_dir)
-        && (lock_is_held(&target_dir.join(lease::FILE))
-            || heartbeat_is_fresh(&target_dir.join(lease::HEARTBEAT)))
+        && (lock_is_held(&target_dir.join(xtask::lease::FILE))
+            || heartbeat_is_fresh(&target_dir.join(xtask::lease::HEARTBEAT)))
     {
         let (entry, _) = inspect_entry(target_dir.to_path_buf())?;
         return Ok(CacheContents {
@@ -644,7 +644,7 @@ fn inspect_entry(path: PathBuf) -> Result<(CacheEntry, bool)> {
     };
     let mut held = lock_is_held(&lock_beside(&slot)) || retained;
     for dir in levels(&path, consts::LEASE_DEPTH)? {
-        for mark in [lease::FILE, lease::HEARTBEAT] {
+        for mark in [xtask::lease::FILE, xtask::lease::HEARTBEAT] {
             let mark = dir.join(mark);
             if let Some(found) = still_there(fs::metadata(&mark))
                 .with_context(|| format!("reading {}", mark.display()))?
@@ -656,8 +656,8 @@ fn inspect_entry(path: PathBuf) -> Result<(CacheEntry, bool)> {
             }
         }
         held = held
-            || lock_is_held(&dir.join(lease::FILE))
-            || heartbeat_is_fresh(&dir.join(lease::HEARTBEAT));
+            || lock_is_held(&dir.join(xtask::lease::FILE))
+            || heartbeat_is_fresh(&dir.join(xtask::lease::HEARTBEAT));
     }
     held = held
         || levels(&path, consts::CARGO_LOCK_DEPTH)?
@@ -913,7 +913,7 @@ pub(crate) fn hold_target(
         .map(|target| {
             if super::ci_in(var) {
                 let directory = collection_directory(&target)?;
-                if let Some(_idle) = lease::evict(&directory)
+                if let Some(_idle) = xtask::lease::PROTOCOL.evict(&directory)
                     .with_context(|| format!("fence idle CI target {}", target.display()))?
                 {
                     super::build_dir::collect_garbage(&directory, consts::GARBAGE_WINDOW)?;
@@ -922,7 +922,7 @@ pub(crate) fn hold_target(
                 }
             }
             let lease =
-                lease::hold(&target).with_context(|| format!("lease {}", target.display()))?;
+                xtask::lease::PROTOCOL.hold(&target).with_context(|| format!("lease {}", target.display()))?;
             Ok(HeldTarget {
                 _sources: claim_beside_alias(checkout, &target, var)?,
                 _lease: lease,
@@ -1003,7 +1003,7 @@ fn is_leased_cargo_target(directory: &Path) -> bool {
     fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_dir())
         && !directory.join("Cargo.toml").exists()
         && !holds_a_build(directory)
-        && [".rustc_info.json", lease::FILE].iter().all(|name| {
+        && [".rustc_info.json", xtask::lease::FILE].iter().all(|name| {
             fs::symlink_metadata(directory.join(name))
                 .is_ok_and(|metadata| metadata.file_type().is_file())
         })
@@ -1173,7 +1173,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let held = build_dir(root.path(), "lint-0", 256);
         let idle = build_dir(root.path(), "lint-1", 512);
-        let held_lease = lease::hold(&held).unwrap();
+        let held_lease = xtask::lease::PROTOCOL.hold(&held).unwrap();
 
         let accounting = enforce_budget(&[root.path().to_path_buf()], u64::MAX).unwrap();
 
@@ -1202,7 +1202,7 @@ mod tests {
             if with_xtask {
                 build_dir(root.path(), consts::XTASK_BUILD, 64);
             }
-            let held = lease::hold(root.path()).unwrap();
+            let held = xtask::lease::PROTOCOL.hold(root.path()).unwrap();
             let roots = [root.path().to_path_buf()];
 
             enforce_budget_preserving(&roots, 0, &roots).unwrap();
@@ -1225,9 +1225,9 @@ mod tests {
             let root = parent.path().join(name);
             fs::create_dir(&root).unwrap();
             fs::write(root.join(".rustc_info.json"), "{}").unwrap();
-            fs::write(root.join(lease::FILE), "").unwrap();
+            fs::write(root.join(xtask::lease::FILE), "").unwrap();
             let build = build_dir(&root, consts::XTASK_BUILD, 128);
-            let held = lease::hold(&build).unwrap();
+            let held = xtask::lease::PROTOCOL.hold(&build).unwrap();
             let roots = [if scan_parent {
                 parent.path().to_path_buf()
             } else {
@@ -1248,7 +1248,7 @@ mod tests {
             enforce_budget_preserving(&roots, 0, &preserved).unwrap();
             assert!(root.is_dir(), "cleanup must preserve the mount root");
             assert!(root.join(".rustc_info.json").is_file());
-            assert!(root.join(lease::FILE).is_file());
+            assert!(root.join(xtask::lease::FILE).is_file());
             #[cfg(unix)]
             {
                 let metadata = fs::metadata(&root).unwrap();
@@ -1269,14 +1269,14 @@ mod tests {
         fs::write(reports.join("junit.xml"), "report").unwrap();
         let nested_source = checkout.join("nested-source");
         fs::create_dir_all(&nested_source).unwrap();
-        for name in ["Cargo.toml", ".rustc_info.json", lease::FILE] {
+        for name in ["Cargo.toml", ".rustc_info.json", xtask::lease::FILE] {
             fs::write(nested_source.join(name), "source metadata").unwrap();
         }
         let build = build_dir(&checkout, "target-stress", 100);
         fs::write(build.join(".rustc_info.json"), "{}").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&build, checkout.join("target-link")).unwrap();
-        let held = lease::hold(&build).unwrap();
+        let held = xtask::lease::PROTOCOL.hold(&build).unwrap();
 
         let roots = build_roots(workspace.path()).unwrap();
         assert_eq!(roots, std::slice::from_ref(&build));
@@ -1304,7 +1304,7 @@ mod tests {
         let missing = root.path().join("absent-runner");
         let idle = build_dir(root.path(), "idle", 4096);
         let held = build_dir(root.path(), "held", 4096);
-        let _lease = lease::hold(&held).unwrap();
+        let _lease = xtask::lease::PROTOCOL.hold(&held).unwrap();
 
         enforce_budget(&[missing.clone(), root.path().to_path_buf()], 0).unwrap();
 
@@ -1325,8 +1325,8 @@ mod tests {
         for path in [&build, &idle] {
             fs::write(path.join(".rustc_info.json"), "{}").unwrap();
         }
-        drop(lease::hold(&idle).unwrap());
-        let held = lease::hold(&build).unwrap();
+        drop(xtask::lease::PROTOCOL.hold(&idle).unwrap());
+        let held = xtask::lease::PROTOCOL.hold(&build).unwrap();
         let source = checkout.path().join("source/preserved.rs");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "source bytes").unwrap();
@@ -1354,7 +1354,7 @@ mod tests {
         let build = build_dir(root.path(), "target", 4096);
         fs::create_dir_all(build.join("debug/build")).unwrap();
         fs::write(build.join(".rustc_info.json"), "{}").unwrap();
-        let held = lease::hold(&build).unwrap();
+        let held = xtask::lease::PROTOCOL.hold(&build).unwrap();
         let alias = root.path().join("alias");
         std::os::unix::fs::symlink(&build, &alias).unwrap();
 
@@ -1400,7 +1400,9 @@ mod tests {
         let build = root.path().join("lint");
         let idle = root.path().join("usdt");
         fs::create_dir_all(&idle).unwrap();
-        let lease = lease::hold(&build).expect("claim the directory the lane builds into");
+        let lease = xtask::lease::PROTOCOL
+            .hold(&build)
+            .expect("claim the directory the lane builds into");
         std::os::unix::fs::symlink("lint", root.path().join(consts::BUILD_ALIAS)).unwrap();
 
         let contents = candidate_entries(root.path(), &[]).unwrap();
@@ -1543,7 +1545,7 @@ mod tests {
     }
 
     fn date_lease(dir: &Path, when: SystemTime) {
-        File::create(dir.join(lease::FILE))
+        File::create(dir.join(xtask::lease::FILE))
             .unwrap()
             .set_modified(when)
             .unwrap();
@@ -1580,7 +1582,7 @@ mod tests {
         let derived = apple_derived_data_beside(&slot).unwrap();
         fs::create_dir_all(&derived).unwrap();
         fs::write(derived.join("suite.xctestrun"), b"Swift tests").unwrap();
-        let producer = lease::hold(&slot).unwrap();
+        let producer = xtask::lease::PROTOCOL.hold(&slot).unwrap();
         retain_ios_build(&slot).unwrap();
         drop(producer);
 
@@ -1640,8 +1642,8 @@ mod tests {
             publish_ios_build(slot, published);
         }
         let _slot = locked(&lock_beside(&slot_locked));
-        let _lease = lease::hold(&leased).unwrap();
-        fs::write(beating.join(lease::HEARTBEAT), b"").unwrap();
+        let _lease = xtask::lease::PROTOCOL.hold(&leased).unwrap();
+        fs::write(beating.join(xtask::lease::HEARTBEAT), b"").unwrap();
         let _cargo = locked(&cargo.join("debug").join(consts::CARGO_LOCK));
 
         reclaim_at_least(&[root.path().to_path_buf()], u64::MAX).unwrap();
@@ -1672,7 +1674,7 @@ mod tests {
         let slot = build_dir(root.path(), "apple-ios-test-0", 4096);
         publish_ios_build(&slot, published);
         let (entry, _) = inspect_entry(slot.clone()).unwrap();
-        let _lease = lease::hold(&slot).unwrap();
+        let _lease = xtask::lease::PROTOCOL.hold(&slot).unwrap();
         assert_eq!(evict(&entry).unwrap(), 0);
         assert!(slot.join("debug/artifact").is_file());
 
@@ -1680,7 +1682,7 @@ mod tests {
         let slot = build_dir(root.path(), "apple-ios-test-0", 4096);
         publish_ios_build(&slot, published);
         let (entry, _) = inspect_entry(slot.clone()).unwrap();
-        fs::write(slot.join(lease::HEARTBEAT), b"").unwrap();
+        fs::write(slot.join(xtask::lease::HEARTBEAT), b"").unwrap();
         assert_eq!(evict(&entry).unwrap(), 0);
         assert!(slot.join("debug/artifact").is_file());
 
@@ -1826,10 +1828,10 @@ mod tests {
         let recent = build_dir(root.path(), "a-recent", 4096);
         let stale = build_dir(root.path(), "b-stale", 4096);
         for (slot, age) in [(&recent, 20), (&stale, 10)] {
-            drop(lease::hold(&slot.join("cargo")).unwrap());
+            drop(xtask::lease::PROTOCOL.hold(&slot.join("cargo")).unwrap());
             File::options()
                 .write(true)
-                .open(slot.join("cargo").join(lease::FILE))
+                .open(slot.join("cargo").join(xtask::lease::FILE))
                 .unwrap()
                 .set_modified(UNIX_EPOCH + Duration::from_secs(age))
                 .unwrap();
@@ -1846,7 +1848,7 @@ mod tests {
     fn a_lease_held_one_level_down_keeps_its_entry() {
         let root = tempfile::tempdir().unwrap();
         let slot = build_dir(root.path(), "review-lane-lint-0", 4096);
-        let _lease = lease::hold(&slot.join("cargo")).unwrap();
+        let _lease = xtask::lease::PROTOCOL.hold(&slot.join("cargo")).unwrap();
 
         enforce_budget(&[root.path().to_path_buf()], 0).unwrap();
 
@@ -1859,7 +1861,11 @@ mod tests {
     fn an_unheld_lease_leaves_its_entry_evictable() {
         let root = tempfile::tempdir().unwrap();
         let build = root.path().join("lint");
-        drop(lease::hold(&build).expect("claim and release"));
+        drop(
+            xtask::lease::PROTOCOL
+                .hold(&build)
+                .expect("claim and release"),
+        );
 
         let contents = candidate_entries(root.path(), &[]).unwrap();
 
@@ -1877,18 +1883,18 @@ mod tests {
         let used = root.path().join("old-but-used");
         let idle = root.path().join("newer-but-idle");
         fs::create_dir_all(&idle).unwrap();
-        drop(lease::hold(&idle).unwrap());
-        drop(lease::hold(&used).unwrap());
+        drop(xtask::lease::PROTOCOL.hold(&idle).unwrap());
+        drop(xtask::lease::PROTOCOL.hold(&used).unwrap());
         for (dir, age) in [(&used, 10), (&idle, 20)] {
             File::options()
                 .write(true)
-                .open(dir.join(lease::FILE))
+                .open(dir.join(xtask::lease::FILE))
                 .unwrap()
                 .set_modified(UNIX_EPOCH + Duration::from_secs(age))
                 .unwrap();
         }
 
-        drop(lease::hold(&used).unwrap());
+        drop(xtask::lease::PROTOCOL.hold(&used).unwrap());
 
         let contents = candidate_entries(root.path(), &[]).unwrap();
         let date = |path: &Path| {
@@ -1908,17 +1914,17 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let long = build_dir(root.path(), "long", 4096);
             let short = build_dir(root.path(), "short", 4096);
-            let running = lease::hold(&long.join(lease_dir)).unwrap();
+            let running = xtask::lease::PROTOCOL.hold(&long.join(lease_dir)).unwrap();
             let long_mark = File::options()
                 .write(true)
-                .open(long.join(lease_dir).join(lease::FILE))
+                .open(long.join(lease_dir).join(xtask::lease::FILE))
                 .unwrap();
             let long_started = UNIX_EPOCH + Duration::from_secs(10);
             long_mark.set_modified(long_started).unwrap();
-            drop(lease::hold(&short.join(lease_dir)).unwrap());
+            drop(xtask::lease::PROTOCOL.hold(&short.join(lease_dir)).unwrap());
             let short_mark = File::options()
                 .write(true)
-                .open(short.join(lease_dir).join(lease::FILE))
+                .open(short.join(lease_dir).join(xtask::lease::FILE))
                 .unwrap();
             let short_finished = UNIX_EPOCH + Duration::from_secs(20);
             short_mark.set_modified(short_finished).unwrap();
@@ -1930,7 +1936,12 @@ mod tests {
                 short_mark.metadata().unwrap().modified().unwrap(),
                 short_finished
             );
-            assert!(lease::evict(&long.join(lease_dir)).unwrap().is_none());
+            assert!(
+                xtask::lease::PROTOCOL
+                    .evict(&long.join(lease_dir))
+                    .unwrap()
+                    .is_none()
+            );
 
             drop(running);
 
@@ -1956,10 +1967,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let leased = root.path().join("lint");
         let legacy = root.path().join("debug");
-        drop(lease::hold(&leased).unwrap());
+        drop(xtask::lease::PROTOCOL.hold(&leased).unwrap());
         File::options()
             .write(true)
-            .open(leased.join(lease::FILE))
+            .open(leased.join(xtask::lease::FILE))
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(10))
             .unwrap();
@@ -1978,7 +1989,7 @@ mod tests {
         };
         assert!(date(&legacy) < date(&leased));
         assert!(
-            !legacy.join(lease::FILE).exists(),
+            !legacy.join(xtask::lease::FILE).exists(),
             "the scan leased a directory it only looked at"
         );
     }
@@ -1990,7 +2001,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let lane = root.path().join("lint");
         fs::create_dir_all(&lane).unwrap();
-        fs::write(lane.join(lease::HEARTBEAT), b"").unwrap();
+        fs::write(lane.join(xtask::lease::HEARTBEAT), b"").unwrap();
 
         let contents = candidate_entries(root.path(), &[]).unwrap();
 
@@ -2010,7 +2021,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let lane = root.path().join("lint");
         fs::create_dir_all(&lane).unwrap();
-        File::create(lane.join(lease::HEARTBEAT))
+        File::create(lane.join(xtask::lease::HEARTBEAT))
             .unwrap()
             .set_times(FileTimes::new().set_modified(
                 SystemTime::now() - consts::HEARTBEAT_MAX_AGE - Duration::from_secs(1),
@@ -2139,7 +2150,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let running = build_dir(root.path(), "lint", 400_000);
         let idle = build_dir(root.path(), "usdt", 400_000);
-        let lane = lease::hold(&running).expect("the lane claims what it builds");
+        let lane = xtask::lease::PROTOCOL
+            .hold(&running)
+            .expect("the lane claims what it builds");
 
         let budget =
             occupied(root.path()) + total_bytes(&candidate_entries(root.path(), &[]).unwrap().held);
@@ -2164,7 +2177,7 @@ mod tests {
         let lane = build_dir(root.path(), "lint", 1);
         let scanned = candidate_entries(root.path(), &[]).unwrap().entries;
 
-        let job = lease::hold(&lane).unwrap();
+        let job = xtask::lease::PROTOCOL.hold(&lane).unwrap();
 
         assert_eq!(evict(&scanned[0]).unwrap(), 0);
         assert!(lane.join("debug/artifact").exists());
@@ -2188,8 +2201,8 @@ mod tests {
         assert!(oldest < idle);
         let budget = total_bytes(&candidates) - 1;
 
-        let _job = lease::hold(&oldest).unwrap();
-        assert!(lease::evict(&oldest).unwrap().is_none());
+        let _job = xtask::lease::PROTOCOL.hold(&oldest).unwrap();
+        assert!(xtask::lease::PROTOCOL.evict(&oldest).unwrap().is_none());
 
         evict_to_budget(candidates, held_bytes, budget);
 
@@ -2222,7 +2235,7 @@ mod tests {
         let left = root.path().join(".evicting-lint-1");
         fs::create_dir_all(left.join("debug")).unwrap();
         fs::write(left.join("debug/artifact"), b"half removed").unwrap();
-        fs::write(left.join(lease::FILE), b"").unwrap();
+        fs::write(left.join(xtask::lease::FILE), b"").unwrap();
 
         enforce_budget(&[root.path().to_path_buf()], u64::MAX).unwrap();
 
@@ -2246,7 +2259,7 @@ mod tests {
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555)).unwrap();
         // Leased, so it goes after the stuck one, which no job ever leased.
         let lint = build_dir(root.path(), "lint", 1);
-        drop(lease::hold(&lint).unwrap());
+        drop(xtask::lease::PROTOCOL.hold(&lint).unwrap());
 
         enforce_budget(&roots, 0).unwrap();
         let usdt = build_dir(root.path(), "usdt", 1);
@@ -2268,7 +2281,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let left = root.path().join(".evicting-lint-1");
         fs::create_dir_all(left.join("debug")).unwrap();
-        let removing = lease::evict(&left).unwrap().expect("nobody holds it");
+        let removing = xtask::lease::PROTOCOL
+            .evict(&left)
+            .unwrap()
+            .expect("nobody holds it");
 
         enforce_budget(&[root.path().to_path_buf()], u64::MAX).unwrap();
 
@@ -2522,7 +2538,7 @@ mod tests {
         let scratch = target.path().join(consts::BUILD_SCRATCH).join("in-use");
         fs::create_dir_all(scratch.parent().unwrap()).unwrap();
         fs::write(&scratch, b"active fixture").unwrap();
-        let first = lease::hold(target.path()).unwrap();
+        let first = xtask::lease::PROTOCOL.hold(target.path()).unwrap();
         let second = hold_target(checkout.path(), &|name| match name {
             "CARGO_TARGET_DIR" => Some(target.path().as_os_str().to_owned()),
             "CI" => Some(OsString::from("true")),
@@ -2530,9 +2546,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(&scratch).unwrap(), b"active fixture");
-        assert!(lease::evict(target.path()).unwrap().is_none());
+        assert!(
+            xtask::lease::PROTOCOL
+                .evict(target.path())
+                .unwrap()
+                .is_none()
+        );
         drop((first, second));
-        assert!(lease::evict(target.path()).unwrap().is_some());
+        assert!(
+            xtask::lease::PROTOCOL
+                .evict(target.path())
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

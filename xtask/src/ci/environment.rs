@@ -519,7 +519,6 @@ mod tests {
 
     #[cfg(unix)]
     use kithara_devtools::common::project::ProjectConfig;
-    use kithara_devtools::lease;
 
     use super::*;
 
@@ -672,7 +671,7 @@ mod tests {
             "artifact paths name the checkout's target"
         );
         assert!(
-            lease::evict(&build).unwrap().is_none(),
+            xtask::lease::PROTOCOL.evict(&build).unwrap().is_none(),
             "the job holds the directory it builds in"
         );
         for name in [
@@ -737,7 +736,7 @@ mod tests {
         assert!(!lease.exists());
         assert!(!fixture_lease.exists());
         assert!(
-            lease::evict(&build).unwrap().is_some(),
+            xtask::lease::PROTOCOL.evict(&build).unwrap().is_some(),
             "a finished job leaves its build to the budget"
         );
     }
@@ -973,7 +972,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let build = build_beside_a_checkout(root.path(), "lint");
 
-        let held = lease::hold(&build).expect("the running job claims its build");
+        let held = xtask::lease::PROTOCOL
+            .hold(&build)
+            .expect("the running job claims its build");
 
         reclaim(root.path());
 

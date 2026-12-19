@@ -1152,7 +1152,9 @@ mod tests {
         .expect("the project config loads");
         let recording = executor_replies(&project.tools).with_reply(
             &[project.tools.program("xcrun"), "xcresulttool"],
-            include_str!("../../tests/fixtures/xcresult-tests.json"),
+            include_str!(
+                "../../../crates/kithara-devtools-context/tests/fixtures/xcresult-tests.json"
+            ),
         );
         let process =
             Process::recording(root, recording).with_toolchain(&ci_config.pins.stable_toolchain);
@@ -1267,7 +1269,7 @@ mod tests {
                     .to_owned();
                 let recording = executor_replies(&project.tools).with_reply(
                     &[project.tools.program("xcrun"), "xcresulttool"],
-                    include_str!("../../tests/fixtures/xcresult-tests.json"),
+                    include_str!("../../../crates/kithara-devtools-context/tests/fixtures/xcresult-tests.json"),
                 );
                 let process = Process::recording(root, recording)
                     .with_toolchain(&ci_config.pins.stable_toolchain);

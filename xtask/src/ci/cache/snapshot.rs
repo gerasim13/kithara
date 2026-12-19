@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use kithara_devtools::{
-    cargo, lease,
+    cargo,
     lock::{FileLock, Wait},
 };
 use serde::Deserialize;
@@ -226,7 +226,9 @@ fn publish_sources(
     cancel: &Cancel,
 ) -> Result<()> {
     child::check(Some(cancel))?;
-    let _build = lease::hold(build).context("hold source publication scratch")?;
+    let _build = xtask::lease::PROTOCOL
+        .hold(build)
+        .context("hold source publication scratch")?;
     let client = Client::load(rc)?;
     let fingerprint = sources_fingerprint(root)?;
     if let Some(object) = client.latest(Sources::PREFIX, &fingerprint)? {
@@ -485,10 +487,10 @@ fn publish(target: &Path, fingerprint: &str, rc: &Path) -> Result<()> {
             .arg("--file")
             .arg(archive.path())
             .arg(staged)
-            .arg(format!("--exclude={}", lease::FILE))
+            .arg(format!("--exclude={}", xtask::lease::FILE))
             .arg(format!(
                 "--exclude={heartbeat}",
-                heartbeat = lease::HEARTBEAT
+                heartbeat = xtask::lease::HEARTBEAT
             ))
             .arg(format!("--exclude={}", consts::SOURCES_RECORD))
             .arg("--directory")
@@ -572,7 +574,7 @@ fn target_is_empty(target: &Path) -> Result<bool> {
         let entry = entry?;
         if !matches!(
             entry.file_name().to_str(),
-            Some(name) if name == lease::FILE || name == lease::HEARTBEAT || name == consts::SOURCES_RECORD
+            Some(name) if name == xtask::lease::FILE || name == xtask::lease::HEARTBEAT || name == consts::SOURCES_RECORD
         ) || !entry.file_type()?.is_file()
         {
             return Ok(false);
@@ -628,9 +630,13 @@ fn verify_archive(archive: &Path) -> Result<()> {
             .filter(|part| *part != Component::CurDir)
             .collect();
         ensure!(
-            ![lease::FILE, lease::HEARTBEAT, consts::SOURCES_RECORD]
-                .iter()
-                .any(|name| relative == Path::new(name)),
+            ![
+                xtask::lease::FILE,
+                xtask::lease::HEARTBEAT,
+                consts::SOURCES_RECORD
+            ]
+            .iter()
+            .any(|name| relative == Path::new(name)),
             "snapshot archive contains live build ownership metadata"
         );
     }
@@ -1019,8 +1025,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("target");
         require_target(&target, true).unwrap();
-        fs::write(target.join(lease::FILE), "held").unwrap();
-        fs::write(target.join(lease::HEARTBEAT), "alive").unwrap();
+        fs::write(target.join(xtask::lease::FILE), "held").unwrap();
+        fs::write(target.join(xtask::lease::HEARTBEAT), "alive").unwrap();
         fs::write(target.join(consts::SOURCES_RECORD), "live claim").unwrap();
 
         assert!(require_target(&target, true).is_ok());
@@ -1050,7 +1056,11 @@ mod tests {
     #[test]
     fn an_archive_cannot_replace_live_build_ownership() {
         let directory = tempfile::tempdir().unwrap();
-        for name in [lease::FILE, lease::HEARTBEAT, consts::SOURCES_RECORD] {
+        for name in [
+            xtask::lease::FILE,
+            xtask::lease::HEARTBEAT,
+            consts::SOURCES_RECORD,
+        ] {
             fs::write(directory.path().join(name), "foreign owner").unwrap();
             let archive = directory.path().join("snapshot.tar");
             let status = Command::new("tar")
@@ -1638,14 +1648,14 @@ exec '{tar}' "$@"
         )
         .unwrap();
         let modified = fs::metadata(&output).unwrap().modified().unwrap();
-        fs::write(target.join(lease::FILE), "old lease").unwrap();
-        fs::write(target.join(lease::HEARTBEAT), "old heartbeat").unwrap();
+        fs::write(target.join(xtask::lease::FILE), "old lease").unwrap();
+        fs::write(target.join(xtask::lease::HEARTBEAT), "old heartbeat").unwrap();
         publish_for_lane(&target, &fingerprint, &rc).unwrap();
 
         fs::remove_dir_all(&target).unwrap();
         fs::create_dir_all(&target).unwrap();
-        fs::write(target.join(lease::FILE), "live lease").unwrap();
-        fs::write(target.join(lease::HEARTBEAT), "live heartbeat").unwrap();
+        fs::write(target.join(xtask::lease::FILE), "live lease").unwrap();
+        fs::write(target.join(xtask::lease::HEARTBEAT), "live heartbeat").unwrap();
         fs::write(target.join(consts::SOURCES_RECORD), "current claim").unwrap();
         assert_eq!(
             restore_for_lane("lint", &target, &root, &home, &rc).unwrap(),
@@ -1657,9 +1667,12 @@ exec '{tar}' "$@"
             "pub const VALUE: u8 = 7;"
         );
         assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), modified);
-        assert_eq!(fs::read(target.join(lease::FILE)).unwrap(), b"live lease");
         assert_eq!(
-            fs::read(target.join(lease::HEARTBEAT)).unwrap(),
+            fs::read(target.join(xtask::lease::FILE)).unwrap(),
+            b"live lease"
+        );
+        assert_eq!(
+            fs::read(target.join(xtask::lease::HEARTBEAT)).unwrap(),
             b"live heartbeat"
         );
         assert_eq!(

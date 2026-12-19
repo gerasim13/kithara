@@ -554,7 +554,7 @@ impl<'a> HostStorage<'a> {
         if !is_idle(pipeline_path, deadline) {
             return Ok(());
         }
-        let Ok(Some(eviction)) = kithara_devtools::lease::evict(pipeline_path) else {
+        let Ok(Some(eviction)) = xtask::lease::PROTOCOL.evict(pipeline_path) else {
             info!(path = %pipeline_path.display(), "keeping leased or unfenced pipeline checkout");
             return Ok(());
         };
@@ -1485,7 +1485,7 @@ fn subtree_is_stale_and_unretained(root: &Path, age: Duration, check_root_mtime:
                 && dir == root
                 && path
                     .file_name()
-                    .is_some_and(|name| name == kithara_devtools::lease::FILE)
+                    .is_some_and(|name| name == xtask::lease::FILE)
             {
                 continue;
             }

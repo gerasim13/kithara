@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use kithara_devtools::lease;
 use tracing::{info, warn};
 
 use super::state::Attempt;
@@ -230,7 +229,9 @@ pub(super) fn inspect(path: &Path, recovering: bool) -> Result<BTreeSet<u64>> {
             }
             saw_suite = true;
             producers = suite_jobs(&entry.path())?;
-        } else if name != OsStr::new(lease::FILE) && name != OsStr::new(lease::HEARTBEAT) {
+        } else if name != OsStr::new(xtask::lease::FILE)
+            && name != OsStr::new(xtask::lease::HEARTBEAT)
+        {
             bail!(
                 "unexpected pipeline checkout entry {}",
                 entry.path().display()
