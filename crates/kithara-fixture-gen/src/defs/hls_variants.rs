@@ -1,5 +1,4 @@
 #![cfg(feature = "hls-inputs")]
-
 use kithara_encode::{EncoderFactory, PackagedEncodeRequest, PcmSource};
 use kithara_stream::{AudioCodec, ContainerFormat, MediaInfo};
 use kithara_test_macros as kithara;
@@ -10,7 +9,7 @@ use crate::{
     defs::packaged::pools,
     fmp4::{Fmp4Package, GaplessEncoding, mux_audio_track},
     signal::{Pcm, SweepMode, Wave},
-    variant_input::{VariantArtifact, VariantCatalog, VariantInput},
+    variant_input::{VariantArtifact, VariantCatalog, VariantInput, two_deck_alignment_inputs},
 };
 
 struct DelayPaddedPcm<'a> {
@@ -404,7 +403,13 @@ fn inputs() -> Vec<VariantInput> {
         profiles.push(profile);
     }
     profiles.extend(gapless_profiles());
-    profiles.into_iter().flat_map(Profile::inputs).collect()
+    let mut inputs = profiles
+        .into_iter()
+        .flat_map(Profile::inputs)
+        .collect::<Vec<_>>();
+    inputs.extend(two_deck_alignment_inputs(true));
+    inputs.extend(two_deck_alignment_inputs(false));
+    inputs
 }
 
 fn gapless_profiles() -> Vec<Profile> {

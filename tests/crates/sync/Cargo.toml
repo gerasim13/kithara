@@ -23,7 +23,7 @@ apple-fused-src = ["kithara/apple-fused-src"]
 kithara = { workspace = true, features = ["test", "link", "usdt", "backend-cpal", "download", "dsp", "mock", "offline", "queue", "resample-rubato", "signal", "stretch-glide", "stretch-signalsmith", "tokio-net", "tokio-rt-multi-thread"] }
 kithara-command = { workspace = true }
 kithara-integration-tests = { workspace = true, features = ["all", "analysis", "link"] }
-kithara-test-fixtures = { workspace = true, default-features = false, features = ["encoded", "library", "packaged", "rhythm", "signal"] }
+kithara-test-fixtures = { workspace = true, default-features = false, features = ["encoded", "hls-inputs", "library", "packaged", "rhythm", "signal"] }
 kithara-test-utils = { workspace = true, features = ["test", "usdt", "hang", "mock"] }
 
 cochlea-features = { workspace = true }
@@ -32,8 +32,10 @@ fieldwork = { workspace = true }
 futures = { workspace = true }
 num-traits = { workspace = true }
 ringbuf = { workspace = true }
+rustfft = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 kithara = { workspace = true, features = ["test", "download", "apple", "client-wreq"] }

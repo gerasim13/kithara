@@ -130,6 +130,11 @@ pub(crate) struct PreparedSources {
 }
 
 impl PreparedSources {
+    pub(super) fn with_grid(mut self, grid: Arc<BeatGridModel>) -> Self {
+        self.grids = OnceLock::from(vec![grid]);
+        self
+    }
+
     pub(crate) fn beat_grid(&self, deck: usize) -> Arc<BeatGridModel> {
         let grids = self.grids();
         grids[deck % grids.len()].clone()

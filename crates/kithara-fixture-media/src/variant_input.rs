@@ -2,12 +2,118 @@ use std::collections::BTreeMap;
 
 use bon::Builder;
 use kithara_stream::AudioCodec;
+use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     fmp4::GaplessEncoding,
     signal::{SweepMode, Wave},
 };
+
+/// Sample rate of the two-deck alignment click track, in Hz.
+pub const TWO_DECK_ALIGNMENT_SAMPLE_RATE: u32 = 48_000;
+/// Channel count of the two-deck alignment click track.
+pub const TWO_DECK_ALIGNMENT_CHANNELS: u16 = 2;
+/// Content frames of the two-deck alignment click track.
+pub const TWO_DECK_ALIGNMENT_FRAMES: usize = 18_432 * 160;
+
+const TWO_DECK_SEGMENT_FRAMES: usize = 18_432;
+const AAC_CHOSEN_PADDING: u32 = 2_112;
+const FLAC_FRAME_SAMPLES: usize = 4_608;
+const AAC_LC_FRAME_SAMPLES: usize = 1_024;
+const AAC_HE_FRAME_SAMPLES: usize = 2_048;
+
+/// Click-track waveform shared by the alignment variants and the truth PCM.
+#[must_use]
+pub fn two_deck_alignment_signal() -> Wave {
+    Wave::clicks(1_000.0, 24_000, 240)
+}
+
+/// HLS variants that share one click-track timeline for two-deck alignment.
+///
+/// If `real_encoder` is true, the list is FLAC 768 kbps, AAC-LC 64 kbps,
+/// AAC-LC 256 kbps, and HE-AAC 64 kbps. Every variant uses encoder delay 0
+/// and an edit list.
+///
+/// If `real_encoder` is false, the list has three variants.
+/// FLAC 768 kbps has no gapless metadata.
+/// AAC-LC 64 kbps uses delay 2112 and an edit list.
+/// AAC-LC 256 kbps uses delay 2112 and no gapless metadata.
+///
+/// Trailing delay aligns each padded stream to the codec frame size.
+#[must_use]
+pub fn two_deck_alignment_inputs(real_encoder: bool) -> Vec<VariantInput> {
+    let lanes: &[(AudioCodec, u64, u32, GaplessEncoding)] = if real_encoder {
+        &[
+            (AudioCodec::Flac, 768_000, 0, GaplessEncoding::Edts),
+            (AudioCodec::AacLc, 64_000, 0, GaplessEncoding::Edts),
+            (AudioCodec::AacLc, 256_000, 0, GaplessEncoding::Edts),
+            (AudioCodec::AacHe, 64_000, 0, GaplessEncoding::Edts),
+        ]
+    } else {
+        &[
+            (AudioCodec::Flac, 768_000, 0, GaplessEncoding::None),
+            (
+                AudioCodec::AacLc,
+                64_000,
+                AAC_CHOSEN_PADDING,
+                GaplessEncoding::Edts,
+            ),
+            (
+                AudioCodec::AacLc,
+                256_000,
+                AAC_CHOSEN_PADDING,
+                GaplessEncoding::None,
+            ),
+        ]
+    };
+    lanes
+        .iter()
+        .copied()
+        .map(|(codec, bit_rate, encoder_delay, gapless_encoding)| {
+            alignment_variant(codec, bit_rate, encoder_delay, gapless_encoding)
+        })
+        .collect()
+}
+
+fn alignment_frame_samples(codec: AudioCodec) -> usize {
+    match codec {
+        AudioCodec::Flac => FLAC_FRAME_SAMPLES,
+        AudioCodec::AacLc => AAC_LC_FRAME_SAMPLES,
+        AudioCodec::AacHe => AAC_HE_FRAME_SAMPLES,
+        _ => panic!("unsupported two-deck alignment codec"),
+    }
+}
+
+fn alignment_variant(
+    codec: AudioCodec,
+    bit_rate: u64,
+    encoder_delay: u32,
+    gapless_encoding: GaplessEncoding,
+) -> VariantInput {
+    let frame_samples = alignment_frame_samples(codec);
+    let total = TWO_DECK_ALIGNMENT_FRAMES
+        + usize::try_from(encoder_delay).expect("fixed alignment delay fits usize");
+    let aligned = total.div_ceil(frame_samples).saturating_mul(frame_samples);
+    let trailing_delay = aligned
+        .saturating_sub(total)
+        .to_u32()
+        .expect("alignment padding fits u32");
+    VariantInput::builder()
+        .codec(codec)
+        .gapless_encoding(gapless_encoding)
+        .signal(two_deck_alignment_signal())
+        .channels(TWO_DECK_ALIGNMENT_CHANNELS)
+        .encoder_delay(encoder_delay)
+        .sample_rate(TWO_DECK_ALIGNMENT_SAMPLE_RATE)
+        .timescale(TWO_DECK_ALIGNMENT_SAMPLE_RATE)
+        .trailing_delay(trailing_delay)
+        .bit_rate(bit_rate)
+        .content_frames(TWO_DECK_ALIGNMENT_FRAMES)
+        .packets_per_segment(TWO_DECK_SEGMENT_FRAMES / frame_samples * 4)
+        .start_frame(0)
+        .build()
+}
 
 /// Complete immutable input identity of one build-time encoded HLS variant.
 #[derive(Builder, Debug, Clone)]
@@ -108,7 +214,10 @@ pub struct VariantCatalog {
 mod tests {
     use kithara_test_utils::kithara;
 
-    use super::{AudioCodec, GaplessEncoding, VariantInput, Wave};
+    use super::{
+        AudioCodec, GaplessEncoding, TWO_DECK_ALIGNMENT_CHANNELS, TWO_DECK_ALIGNMENT_FRAMES,
+        TWO_DECK_ALIGNMENT_SAMPLE_RATE, VariantInput, Wave, two_deck_alignment_inputs,
+    };
 
     #[kithara::fixture]
     fn variant() -> VariantInput {
@@ -162,5 +271,112 @@ mod tests {
             variant.key(),
             format!("{prefix}/44100/2/180224/22/0/128000/44100/0/0/edts/saw")
         );
+    }
+
+    #[kithara::test]
+    #[case::native(true)]
+    #[case::controlled(false)]
+    fn two_deck_alignment_inputs_share_one_click_track_timeline(#[case] real_encoder: bool) {
+        let inputs = two_deck_alignment_inputs(real_encoder);
+        let expected = if real_encoder {
+            vec![
+                (
+                    AudioCodec::Flac,
+                    768_000,
+                    0,
+                    0,
+                    GaplessEncoding::Edts,
+                    4_608,
+                ),
+                (
+                    AudioCodec::AacLc,
+                    64_000,
+                    0,
+                    0,
+                    GaplessEncoding::Edts,
+                    1_024,
+                ),
+                (
+                    AudioCodec::AacLc,
+                    256_000,
+                    0,
+                    0,
+                    GaplessEncoding::Edts,
+                    1_024,
+                ),
+                (
+                    AudioCodec::AacHe,
+                    64_000,
+                    0,
+                    0,
+                    GaplessEncoding::Edts,
+                    2_048,
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    AudioCodec::Flac,
+                    768_000,
+                    0,
+                    0,
+                    GaplessEncoding::None,
+                    4_608,
+                ),
+                (
+                    AudioCodec::AacLc,
+                    64_000,
+                    2_112,
+                    960,
+                    GaplessEncoding::Edts,
+                    1_024,
+                ),
+                (
+                    AudioCodec::AacLc,
+                    256_000,
+                    2_112,
+                    960,
+                    GaplessEncoding::None,
+                    1_024,
+                ),
+            ]
+        };
+        assert_eq!(inputs.len(), expected.len());
+        for (input, (codec, bit_rate, encoder_delay, trailing_delay, gapless, frame_samples)) in
+            inputs.iter().zip(expected)
+        {
+            assert_eq!(input.codec, codec);
+            assert_eq!(input.bit_rate, bit_rate);
+            assert_eq!(input.encoder_delay, encoder_delay);
+            assert_eq!(input.trailing_delay, trailing_delay);
+            assert_eq!(input.gapless_encoding, gapless);
+            assert_eq!(input.sample_rate, TWO_DECK_ALIGNMENT_SAMPLE_RATE);
+            assert_eq!(input.timescale, TWO_DECK_ALIGNMENT_SAMPLE_RATE);
+            assert_eq!(input.channels, TWO_DECK_ALIGNMENT_CHANNELS);
+            assert_eq!(input.content_frames, TWO_DECK_ALIGNMENT_FRAMES);
+            assert_eq!(input.start_frame, 0);
+            assert_eq!(input.packets_per_segment, 18_432 / frame_samples * 4);
+            let total = input
+                .content_frames
+                .saturating_add(
+                    usize::try_from(input.encoder_delay).expect("fixed delay fits usize"),
+                )
+                .saturating_add(
+                    usize::try_from(input.trailing_delay).expect("fixed padding fits usize"),
+                );
+            assert_eq!(total % frame_samples, 0);
+            match input.signal {
+                Wave::Clicks {
+                    hz,
+                    period_frames,
+                    burst_frames,
+                } => {
+                    assert_eq!(hz.to_bits(), 1_000.0f64.to_bits());
+                    assert_eq!(period_frames, 24_000);
+                    assert_eq!(burst_frames, 240);
+                }
+                _ => panic!("alignment input must carry the click-track source"),
+            }
+        }
     }
 }

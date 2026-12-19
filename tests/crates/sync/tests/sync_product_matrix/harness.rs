@@ -538,6 +538,7 @@ struct DeckSetup {
     track: Option<TrackSettings>,
     /// Ordered session rack for all decks.
     fx: Vec<FxSlot>,
+    initial_variants: Vec<usize>,
 }
 
 fn linked_mixer() -> kithara::play::DeckMixerConfig {
@@ -734,7 +735,12 @@ impl ProductHarness {
         decoder: Option<DecoderBackend>,
         setup: DeckSetup,
     ) -> Self {
-        let DeckSetup { track, fx } = setup;
+        let DeckSetup {
+            track,
+            fx,
+            initial_variants,
+        } = setup;
+        assert!(initial_variants.is_empty() || initial_variants.len() == case.decks);
         let provider = prepared.provider();
         let sources: Vec<_> = prepared
             .paths
@@ -825,7 +831,9 @@ impl ProductHarness {
             )
             .downloader(prepared.server.modeled_downloader())
             .store(memory_asset_store())
-            .initial_abr_mode(AbrMode::manual(0))
+            .initial_abr_mode(AbrMode::manual(
+                initial_variants.get(index).copied().unwrap_or(0),
+            ))
             .discriminator(format!("{}-{provider:?}-{index}", case.id));
             let events = deck.bus().scoped();
             decoder_receivers.push(events.subscribe::<DecoderEvent>());
@@ -1909,6 +1917,30 @@ impl ProductHarness {
             DeckSetup {
                 track: Some(track),
                 fx,
+                ..DeckSetup::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn new_with_variant_capture(
+        case: SyncCase,
+        prepared: &PreparedSources,
+        decoder: DecoderBackend,
+        variants: [usize; 2],
+        fx: Vec<FxSlot>,
+    ) -> Self {
+        Self::build(
+            case,
+            prepared,
+            Start::Seconds(0.0),
+            Audible::Mix,
+            BLOCK_FRAMES,
+            Some(decoder),
+            DeckSetup {
+                track: Some(TrackSettings::default()),
+                fx,
+                initial_variants: variants.to_vec(),
             },
         )
         .await
