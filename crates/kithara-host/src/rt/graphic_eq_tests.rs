@@ -316,3 +316,94 @@ fn silent_blocks_bypass_when_off_and_still_process_when_on() {
             .all(|sample| sample.abs().to_bits() == 0.0_f32.to_bits())
     );
 }
+
+#[kithara::test]
+#[case::active(false)]
+#[case::through_bypass(true)]
+fn valid_configuration_recovers_after_a_rejected_shelf(#[case] through_bypass: bool) {
+    let mut info = proc_info_at(0);
+    info.sample_rate = NonZeroU32::new(768_000).expect("rate");
+    info.sample_rate_recip = f64::from(info.sample_rate.get()).recip();
+    let mut processor = GraphicEqProcessor::new(info.sample_rate).expect("flat EQ at 768 kHz");
+    let mut gains = [GainDb::DEFAULT; 10];
+    gains[0] = GainDb::MAX;
+    let rejected = GraphicEqConfig::builder()
+        .enabled(true)
+        .gains(gains)
+        .build();
+    let mut rejected_extra = extra(&[(0, on(rejected))]);
+    let (left, right) = dc(info.frames);
+    let (mut out_left, mut out_right) = (vec![CANARY; info.frames], vec![CANARY; info.frames]);
+    assert_eq!(
+        render(
+            &mut processor,
+            &mut rejected_extra,
+            &info,
+            &left,
+            &right,
+            &mut out_left,
+            &mut out_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(processor.muted);
+    assert!(
+        out_left
+            .iter()
+            .chain(&out_right)
+            .all(|sample| *sample == 0.0)
+    );
+    if through_bypass {
+        let mut bypass_extra = extra(&[(0, off())]);
+        assert_eq!(
+            render(
+                &mut processor,
+                &mut bypass_extra,
+                &info,
+                &left,
+                &right,
+                &mut out_left,
+                &mut out_right,
+            ),
+            ProcessStatus::Bypass
+        );
+        assert!(!processor.muted);
+    }
+    let flat = GraphicEqPreset::Flat.config();
+    let mut valid_extra = extra(&[(0, on(flat))]);
+    assert_eq!(
+        render(
+            &mut processor,
+            &mut valid_extra,
+            &info,
+            &left,
+            &right,
+            &mut out_left,
+            &mut out_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(!processor.muted);
+    let mut reference = GraphicEqProcessor::new(info.sample_rate).expect("fresh flat EQ");
+    let mut reference_extra = extra(&[(0, on(flat))]);
+    let (mut expected_left, mut expected_right) = (vec![0.0; info.frames], vec![0.0; info.frames]);
+    assert_eq!(
+        render(
+            &mut reference,
+            &mut reference_extra,
+            &info,
+            &left,
+            &right,
+            &mut expected_left,
+            &mut expected_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(
+        out_left
+            .iter()
+            .all(|sample| sample.is_finite() && *sample > 0.0)
+    );
+    assert_eq!(bits(&out_left), bits(&expected_left));
+    assert_eq!(bits(&out_right), bits(&expected_right));
+}

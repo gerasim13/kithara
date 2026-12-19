@@ -137,9 +137,9 @@ impl GraphicEq {
         for (index, frequency) in GRAPHIC_EQ_CENTRES.into_iter().enumerate() {
             let coefficients = if self.active[index] {
                 let kind = match index {
-                    0 => Type::LowShelf(f64::from(gains[index])),
-                    9 => Type::HighShelf(f64::from(gains[index])),
-                    _ => Type::PeakingEQ(f64::from(gains[index])),
+                    0 => Type::LowShelf(f64::from(f32::from(gains[index]))),
+                    9 => Type::HighShelf(f64::from(f32::from(gains[index]))),
+                    _ => Type::PeakingEQ(f64::from(f32::from(gains[index]))),
                 };
                 design(kind, rate, frequency, BAND_Q)?
             } else {

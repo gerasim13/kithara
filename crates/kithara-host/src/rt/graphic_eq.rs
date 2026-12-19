@@ -79,10 +79,8 @@ impl AudioNodeProcessor for GraphicEqProcessor {
             .clone()
             .all(|(_, span)| !span.settings().master_eq().enabled())
         {
-            if let Some((_, span)) = spans.last()
-                && self.eq.configure(span.settings().master_eq()).is_err()
-            {
-                self.muted = true;
+            if let Some((_, span)) = spans.last() {
+                self.muted = self.eq.configure(span.settings().master_eq()).is_err();
             }
             report_graphic_eq(&mut extra.store, None);
             return ProcessStatus::Bypass;
@@ -105,11 +103,14 @@ impl AudioNodeProcessor for GraphicEqProcessor {
         let mut peaks = None;
         for (range, span) in spans {
             let config = span.settings().master_eq();
-            if let Err(error) = self.eq.configure(config) {
-                let _ = extra.logger.try_error_with(|line| {
-                    let _ = write!(line, "master graphic EQ configuration failed: {error}");
-                });
-                self.muted = true;
+            match self.eq.configure(config) {
+                Ok(()) => self.muted = false,
+                Err(error) => {
+                    let _ = extra.logger.try_error_with(|line| {
+                        let _ = write!(line, "master graphic EQ configuration failed: {error}");
+                    });
+                    self.muted = true;
+                }
             }
             if !config.enabled() {
                 peaks = None;
