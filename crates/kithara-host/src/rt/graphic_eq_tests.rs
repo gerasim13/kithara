@@ -407,3 +407,120 @@ fn valid_configuration_recovers_after_a_rejected_shelf(#[case] through_bypass: b
     assert_eq!(bits(&out_left), bits(&expected_left));
     assert_eq!(bits(&out_right), bits(&expected_right));
 }
+
+#[kithara::test]
+fn failed_stream_retune_stays_muted_until_both_banks_are_valid() {
+    let mut info = proc_info_at(0);
+    let mut processor = processor();
+    let mut gains = [GainDb::DEFAULT; 10];
+    gains[0] = GainDb::MAX;
+    let boosted = GraphicEqConfig::builder()
+        .enabled(true)
+        .gains(gains)
+        .build();
+    let mut boosted_extra = extra(&[(0, on(boosted))]);
+    let (left, right) = dc(info.frames);
+    let (mut out_left, mut out_right) = (vec![0.0; info.frames], vec![0.0; info.frames]);
+    assert_eq!(
+        render(
+            &mut processor,
+            &mut boosted_extra,
+            &info,
+            &left,
+            &right,
+            &mut out_left,
+            &mut out_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(!processor.muted);
+    info.sample_rate = NonZeroU32::new(768_000).expect("rate");
+    info.sample_rate_recip = f64::from(info.sample_rate.get()).recip();
+    processor.new_stream(
+        &StreamInfo {
+            sample_rate: info.sample_rate,
+            ..Default::default()
+        },
+        &mut ProcStreamCtx {
+            store: &mut boosted_extra.store,
+            logger: &mut boosted_extra.logger,
+        },
+    );
+    assert!(processor.muted);
+    assert_eq!(
+        processor.eq.configure(boosted),
+        Err(FilterError::Parameters)
+    );
+    out_left.copy_from_slice(&left);
+    out_right.copy_from_slice(&right);
+    assert_eq!(
+        processor.eq.process(&mut out_left, &mut out_right),
+        Err(FilterError::Parameters)
+    );
+    assert_eq!(bits(&out_left), bits(&left));
+    assert_eq!(bits(&out_right), bits(&right));
+    assert_eq!(
+        render(
+            &mut processor,
+            &mut boosted_extra,
+            &info,
+            &left,
+            &right,
+            &mut out_left,
+            &mut out_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(processor.muted);
+    assert!(
+        out_left
+            .iter()
+            .chain(&out_right)
+            .all(|sample| *sample == 0.0)
+    );
+    let flat = GraphicEqPreset::Flat.config();
+    let mut flat_extra = extra(&[(0, on(flat))]);
+    assert_eq!(
+        render(
+            &mut processor,
+            &mut flat_extra,
+            &info,
+            &left,
+            &right,
+            &mut out_left,
+            &mut out_right,
+        ),
+        ProcessStatus::OutputsModified
+    );
+    assert!(!processor.muted);
+    let mut reference = GraphicEq::new(info.sample_rate).expect("flat EQ at the new rate");
+    reference.configure(flat).expect("enable flat EQ");
+    let (mut expected_left, mut expected_right) = (left.clone(), right.clone());
+    assert!(
+        reference
+            .process(&mut expected_left, &mut expected_right)
+            .expect("reference block")
+            .is_some()
+    );
+    assert!(
+        out_left
+            .iter()
+            .all(|sample| sample.is_finite() && *sample > 0.0)
+    );
+    assert_eq!(bits(&out_left), bits(&expected_left));
+    assert_eq!(bits(&out_right), bits(&expected_right));
+    out_left.copy_from_slice(&left);
+    out_right.copy_from_slice(&right);
+    expected_left.copy_from_slice(&left);
+    expected_right.copy_from_slice(&right);
+    let peaks = processor
+        .eq
+        .process(&mut out_left, &mut out_right)
+        .expect("recovered block")
+        .expect("recovered peaks");
+    let expected_peaks = reference
+        .process(&mut expected_left, &mut expected_right)
+        .expect("reference block")
+        .expect("reference peaks");
+    assert_eq!(peaks.map(f32::to_bits), expected_peaks.map(f32::to_bits));
+}

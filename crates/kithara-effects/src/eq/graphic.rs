@@ -83,6 +83,7 @@ impl GraphicEqPreset {
 pub struct GraphicEq {
     rate: NonZeroU32,
     config: GraphicEqConfig,
+    valid: bool,
     response: Biquad,
     analysis: Vec<Biquad>,
     active: [bool; 10],
@@ -100,6 +101,7 @@ impl GraphicEq {
         let mut eq = Self {
             rate,
             config: GraphicEqConfig::default(),
+            valid: false,
             response: Biquad::new(stereo, sections)?,
             analysis: (0..10)
                 .map(|_| Biquad::new(stereo, NonZeroUsize::MIN))
@@ -116,18 +118,24 @@ impl GraphicEq {
     /// # Errors
     /// Returns an invalid or unrepresentable filter design.
     pub fn configure(&mut self, config: GraphicEqConfig) -> Result<(), FilterError> {
-        if self.config == config {
+        if self.valid && self.config == config {
             return Ok(());
         }
-        if self.config.gains() != config.gains() {
+        let reset = !self.valid || self.config.enabled() != config.enabled();
+        if !self.valid {
+            self.design_analysis()?;
+        }
+        if !self.valid || self.config.gains() != config.gains() {
+            self.valid = false;
             self.design_response(config.gains())?;
         }
         self.preamp = amplitude(config.preamp());
         self.gains = config.gains().map(amplitude);
-        if self.config.enabled() != config.enabled() {
+        if reset {
             self.reset();
         }
         self.config = config;
+        self.valid = true;
         Ok(())
     }
 
@@ -186,17 +194,15 @@ impl GraphicEq {
     /// # Errors
     /// Returns an invalid or unrepresentable filter design.
     pub fn retune(&mut self, rate: NonZeroU32) -> Result<(), FilterError> {
+        self.valid = false;
         self.rate = rate;
-        self.design_analysis()?;
-        self.design_response(self.config.gains())?;
-        self.reset();
-        Ok(())
+        self.configure(self.config)
     }
 
     /// Processes equal stereo planes and returns their ten post-gain peaks.
     /// Returns no peaks during bypass. Empty active calls return ten zeros.
     /// # Errors
-    /// Refuses unequal plane lengths before any mutation, or a filter error.
+    /// Returns a shape or filter error. Invalid banks leave samples unchanged.
     pub fn process(
         &mut self,
         left: &mut [f32],
@@ -207,6 +213,9 @@ impl GraphicEq {
         }
         if !self.config.enabled() {
             return Ok(None);
+        }
+        if !self.valid {
+            return Err(FilterError::Parameters);
         }
         let mut peaks = [0.0_f32; 10];
         for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
