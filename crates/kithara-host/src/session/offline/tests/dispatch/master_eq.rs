@@ -153,6 +153,10 @@ fn active_flat_and_boost_publish_post_gain_peaks_before_ducking_and_off_clears_t
         assert_eq!(state.settings.config().master_eq(), preset.config());
         assert!(state.root_view.master_eq_peaks().is_some());
     }
+    let stream = state.stream.take();
+    state.publish_root();
+    assert_eq!(state.root_view.master_eq_peaks(), None);
+    state.stream = stream;
     configure_next(
         &mut state,
         HostSettingsChange::MasterEq(GraphicEqConfig::default()),

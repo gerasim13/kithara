@@ -632,7 +632,8 @@ impl<T, S> SessionState<T, S> {
     }
 
     fn master_eq_peaks(&self) -> Option<[f32; 10]> {
-        if self.output_phase != OutputPhase::Running
+        if self.stream.is_none()
+            || self.output_phase != OutputPhase::Running
             || !self.settings.config().master_eq().enabled()
         {
             return None;
