@@ -402,6 +402,29 @@ mod tests {
     }
 
     #[kithara::test]
+    #[case::sized(Some(6))]
+    #[case::unbounded(None)]
+    fn a_rewrite_commit_replaces_the_file(#[case] final_len: Option<u64>) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rewrite.dat");
+        let (driver, _) =
+            MmapDriver::open(MmapOptions::for_path(path.clone()).initial_len(64).build()).unwrap();
+        driver.write_at(0, b"first", false).unwrap();
+        driver.commit(Some(5)).unwrap();
+
+        driver.reactivate().unwrap();
+        driver.write_at(0, b"second", false).unwrap();
+        driver.commit(final_len).unwrap();
+
+        let mut bytes = [0; 6];
+        assert_eq!(driver.read_committed(0, &mut bytes).unwrap(), Some(6));
+        assert_eq!(&bytes, b"second");
+        assert_eq!(&fs::read(&path).unwrap()[..6], b"second");
+        assert_eq!(fs::metadata(&path).unwrap().len(), final_len.unwrap_or(64));
+        assert!(!dir.path().join("rewrite.dat.kithara-rewrite").exists());
+    }
+
+    #[kithara::test]
     fn clearing_committed_mapping_retires_it() {
         let dir = TempDir::new().unwrap();
         let (driver, _) =
