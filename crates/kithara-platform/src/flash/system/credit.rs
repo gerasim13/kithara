@@ -60,13 +60,10 @@ pub(crate) fn mark_dedicated(origin: &'static Location<'static>) {
     FLASH.sync_holder_running(origin);
 }
 
-/// Dedicated-pacer credit reserved on the parent before spawning, then moved
-/// to the child and claimed as `Running`. Reserving only after the child
-/// starts lets a sibling observe `active == 0` and advance its watchdog
+/// Dedicated-pacer credit reserved on the parent before spawning or queueing,
+/// then moved to the child and claimed as `Running`. Reserving only after the
+/// child starts lets a sibling observe `active == 0` and advance its watchdog
 /// before the pacer's initial decode/ring-fill burst runs.
-/// A pooled closure reserves through [`DedicatedSlot::reserve_pooled`]
-/// instead: it counts the slot when the closure starts, because a closure
-/// waiting in the pool queue holds no work and must not veto the clock.
 /// An unclaimed slot returns all reservations on drop, including `active` and,
 /// for `spawn_named`, the named-thread count, so failed or discarded work cannot
 /// wedge the engine.
@@ -76,9 +73,6 @@ pub(crate) struct DedicatedSlot {
     /// `ACTIVE_NAMED_THREADS` increment alongside the `active` reservation.
     /// The `spawn_blocking` variant owns only the credit.
     named: bool,
-    /// True once this slot counted its `active` reservation. A queued pooled
-    /// closure holds the slot without counting it until it starts.
-    counted: bool,
     /// The spawn site, captured on the parent and moved into the child with
     /// the reservation, so the claim can name WHO is holding the engine.
     origin: &'static Location<'static>,
@@ -109,10 +103,6 @@ impl DedicatedSlot {
     /// `join`, receiving the credit on exit.
     pub(crate) fn claim_pooled(mut self) -> PoolParticipant {
         debug_assert!(!self.named, "claim_pooled on a spawn_named slot");
-        if !self.counted {
-            FLASH.pre_count_dedicated();
-            self.counted = true;
-        }
         let join = self.join.take();
         let origin = self.origin;
         mem::forget(self);
@@ -153,20 +143,6 @@ impl DedicatedSlot {
         FLASH.pre_count_dedicated();
         Self {
             named: false,
-            counted: true,
-            origin,
-            join: None,
-        }
-    }
-
-    /// Reserve an ambient pooled closure's slot without counting it yet. The
-    /// closure counts `active` in [`Self::claim_pooled`], when it starts, so a
-    /// closure still waiting in the pool queue cannot veto the clock for the
-    /// whole queue wait.
-    pub(crate) fn reserve_pooled(origin: &'static Location<'static>) -> Self {
-        Self {
-            named: false,
-            counted: false,
             origin,
             join: None,
         }
@@ -179,7 +155,6 @@ impl DedicatedSlot {
         FLASH.pre_count_dedicated();
         Self {
             named: true,
-            counted: true,
             origin,
             join: None,
         }
@@ -188,12 +163,11 @@ impl DedicatedSlot {
 
 impl Drop for DedicatedSlot {
     /// An unconsumed reservation returns raw `active` on drop because no
-    /// thread claimed it. This release can itself be the quiescent edge. A
-    /// queued pooled slot never counted `active`, so it hands over no slot.
+    /// thread claimed it. This release can itself be the quiescent edge.
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
-            hand_over(Some(&join), self.counted.then(|| HeldSlot { _priv: () }));
-        } else if self.counted {
+            hand_over(Some(&join), Some(HeldSlot { _priv: () }));
+        } else {
             FLASH.release_slot().fire();
         }
         if self.named {

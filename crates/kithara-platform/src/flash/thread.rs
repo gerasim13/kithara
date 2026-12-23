@@ -193,10 +193,8 @@ where
 
 /// Capture platform context before queueing work onto a reusable thread pool.
 ///
-/// Ambient work holds quiescence credit while running. The closure counts it
-/// when it starts, so work still waiting in the pool queue does not veto the
-/// clock for the whole queue wait. The closure restores the pool thread's
-/// context on completion, including unwinding.
+/// Ambient work reserves quiescence credit while queued and running. The closure
+/// restores the pool thread's context on completion, including unwinding.
 #[track_caller]
 pub fn wrap_pool_task<F, R>(f: F) -> impl FnOnce() -> R + Send + 'static
 where
@@ -219,7 +217,7 @@ where
 {
     let origin = Location::caller();
     let ambient = crate::flash::ambient_snapshot();
-    let slot = ambient.then(|| DedicatedSlot::reserve_pooled(origin).joined(join.clone()));
+    let slot = ambient.then(|| DedicatedSlot::reserve(origin).joined(join.clone()));
     move || {
         let _ambient = crate::flash::set_ambient_for_spawn(ambient);
         let _flash = crate::flash::enter_dynamic(false);
