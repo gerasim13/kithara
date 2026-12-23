@@ -73,10 +73,12 @@ where
 }
 
 /// Spawns blocking work, delegating directly to Tokio outside simulation.
-/// Under flash, ambient work reserves `active` before queueing, then claims it
-/// `Running` for the closure lifetime. Engine parks release credit; time advances
-/// while the closure waits, never while queued or running, so virtual deadlines
-/// cannot outrun real work. Non-ambient work remains uncounted.
+/// Under flash, ambient work claims `active` when the closure starts and holds
+/// it `Running` for the closure lifetime. Engine parks release credit; time
+/// advances while the closure waits, never while it runs, so virtual deadlines
+/// cannot outrun real work. Work still waiting in the pool queue holds no
+/// credit, so a long queue wait cannot freeze the clock. Non-ambient work
+/// remains uncounted.
 /// The parent's ambient snapshot is restored for the closure's lifetime because
 /// thread-locals do not cross the blocking pool.
 /// Completed work keeps its engine credit until its waiting joiner wakes.
