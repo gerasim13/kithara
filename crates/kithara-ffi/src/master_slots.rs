@@ -1,8 +1,11 @@
-use kithara::host::{FxParamChange, FxSlotAddress, FxSlotChange, FxSlotEdit, MasterFx};
+use kithara::host::{
+    FxParamChange, FxSlotAddress, FxSlotChange, FxSlotEdit, FxSlotParamSnapshot, MasterFx,
+};
 
 use crate::{player::AudioPlayer, types::FfiError, with_session};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, kithara_derive::Mirror)]
+#[mirror(into = MasterFx)]
 #[cfg_attr(
     all(feature = "uniffi", not(target_arch = "wasm32")),
     derive(uniffi::Enum)
@@ -13,17 +16,6 @@ pub enum FfiMasterFx {
     Tone,
     Glue,
     Drive,
-}
-
-impl From<FfiMasterFx> for MasterFx {
-    fn from(choice: FfiMasterFx) -> Self {
-        match choice {
-            FfiMasterFx::Sub => Self::Sub,
-            FfiMasterFx::Tone => Self::Tone,
-            FfiMasterFx::Glue => Self::Glue,
-            FfiMasterFx::Drive => Self::Drive,
-        }
-    }
 }
 
 impl TryFrom<MasterFx> for FfiMasterFx {
@@ -122,7 +114,7 @@ impl AudioPlayer {
             .filter(|slot| slot.choices().next().is_some())
             .map(|slot| {
                 let choice = slot.choice().map(FfiMasterFx::try_from).transpose()?;
-                let mut controls: Vec<_> = slot.params().map(|param| param.value()).collect();
+                let mut controls: Vec<_> = slot.params().map(FxSlotParamSnapshot::value).collect();
                 let enabled = controls.pop() == Some(1.0);
                 Ok(FfiMasterSlot {
                     choice,

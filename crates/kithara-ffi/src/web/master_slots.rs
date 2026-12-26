@@ -71,8 +71,8 @@ fn post(edits: JsValue) -> Result<Ticket<PlayError>, JsValue> {
     let changes = batch?;
     bridge::with_session(|host| {
         host.send(HostCommand::Fx {
-            at: When::Next,
             changes,
+            at: When::Next,
         })
     })
     .map_err(refusal)
@@ -128,7 +128,7 @@ impl AudioPlayer {
 #[cfg(test)]
 mod tests {
     use ::kithara::{
-        host::MasterFx,
+        host::{FxSlotParamSnapshot, MasterFx},
         platform::{thread, time::Duration},
     };
     use kithara_test_utils::{kithara, wait_until};
@@ -181,7 +181,7 @@ mod tests {
         let snapshot = bridge::with_session(|host| Ok(host.fx_snapshot())).expect("active Host");
         let first = &snapshot.master()[0];
         assert_eq!(first.choice(), amount.map(|_| MasterFx::Glue));
-        let values = first.params().map(|param| param.value());
+        let values = first.params().map(FxSlotParamSnapshot::value);
         assert!(values.eq(amount.into_iter().chain(amount.map(|_| f64::from(enabled)))));
     }
 

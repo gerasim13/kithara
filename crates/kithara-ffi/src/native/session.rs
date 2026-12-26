@@ -349,7 +349,7 @@ impl AudioPlayer {
 #[cfg(test)]
 mod tests {
     use ::kithara::{
-        host::MasterFx,
+        host::{FxSlotParamSnapshot, MasterFx},
         platform::{CancelScope, sync::Arc, time::Duration},
     };
     use kithara_test_fixtures::assets;
@@ -519,13 +519,13 @@ mod tests {
             let snapshot = with_active(|host| Ok(host.fx_snapshot())).expect("active session");
             let first = &snapshot.master()[0];
             assert_eq!(first.choice(), choice.map(MasterFx::from));
-            let mut values: Vec<_> = first.params().map(|param| param.value()).collect();
+            let mut values: Vec<_> = first.params().map(FxSlotParamSnapshot::value).collect();
             assert_eq!(values.pop(), choice.map(|_| f64::from(enabled)));
             assert_eq!(values, controls);
         };
         let glue = FfiMasterFx::Glue;
-        let switch = |enabled| FfiMasterEdit::Switch { slot: 0, enabled };
-        let select = |choice| FfiMasterEdit::Select { slot: 0, choice };
+        let switch = |enabled| FfiMasterEdit::Switch { enabled, slot: 0 };
+        let select = |choice| FfiMasterEdit::Select { choice, slot: 0 };
         let amount = |value| FfiMasterEdit::Control {
             slot: 0,
             choice: glue,
