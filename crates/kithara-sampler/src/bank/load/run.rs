@@ -103,7 +103,6 @@ impl<'reader, R: AudioRead + AudioControl + AudioSession + ?Sized, S: HasPool<f3
         Ok(loader)
     }
 
-    // Some decoders publish the first visible timestamp only after priming.
     fn discover(&mut self) -> Result<(), LoadError> {
         let Some(probe) = &mut self.discovery else {
             return Ok(());

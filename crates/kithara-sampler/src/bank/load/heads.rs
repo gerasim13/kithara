@@ -198,7 +198,6 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    // A visible duration alone gives only a lower bound for the raw endpoint.
     pub(super) fn endpoint_probe(
         &self,
         spec: AudioSpec,

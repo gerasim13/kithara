@@ -73,7 +73,6 @@ impl Load {
     }
 }
 
-// The decoder can trim preroll before it returns the first PCM block.
 enum Landing {
     First(Option<usize>),
     Next { expected: usize, skip: usize },
