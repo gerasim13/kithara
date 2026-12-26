@@ -581,10 +581,9 @@ fn listening_decks(period: usize) -> [PcmDeck; 2] {
         let phase = (frame % period).to_f64().expect("phase") / period.to_f64().expect("period");
         let cycle = frame / period;
         let incoming = match cycle {
-            0 => 0.0,
+            0 | 13 => 0.0,
             1 => 0.60 * phase,
             12 => 0.60 * (1.0 - phase),
-            13 => 0.0,
             14 => phase,
             15.. => 1.0,
             _ => 0.60,
