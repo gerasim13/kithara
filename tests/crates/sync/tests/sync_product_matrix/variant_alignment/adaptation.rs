@@ -12,7 +12,7 @@ use num_traits::ToPrimitive;
 use super::ladder::{SAMPLE_BYTES, THROTTLE_MS, THROTTLED_MEDIA};
 
 /// ABR and download topics share the deck's sequence counter.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct Trace(Vec<Envelope<TestEvent>>);
 
 impl Trace {
@@ -20,7 +20,10 @@ impl Trace {
         loop {
             match events.try_recv() {
                 Ok(envelope) => {
-                    if matches!(envelope.event, TestEvent::Abr(_) | TestEvent::Downloader(_)) {
+                    if matches!(
+                        envelope.event,
+                        TestEvent::Abr(_) | TestEvent::Downloader(_) | TestEvent::Decoder(_)
+                    ) {
                         self.0.push(envelope);
                     }
                 }

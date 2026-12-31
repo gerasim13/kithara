@@ -665,6 +665,8 @@ async fn run_auto_scenario(
         .expect("automatic quality on B");
     let mut extra = 0;
     let mut proven = false;
+    let mut history = Vec::with_capacity(AUTO_WINDOWS + AUTO_EXTRA_WINDOWS);
+    let auto_started = Instant::now();
     for window in 0..AUTO_WINDOWS + AUTO_EXTRA_WINDOWS {
         let window_started = Instant::now();
         let before = take.pcm[0].len() / 2;
@@ -673,7 +675,17 @@ async fn run_auto_scenario(
             trace.drain(&mut events);
         }
         take.measure("automatic quality window", before, before + RATE);
-        if let Some(target) = trace.downshift(pair[1], threshold) {
+        let downshift = trace.downshift(pair[1], threshold);
+        history.push((
+            window,
+            auto_started.elapsed(),
+            take.pcm[0].len() / 2,
+            handle.current_variant_index(),
+            handle.pending_claim(),
+            downshift,
+            extra,
+        ));
+        if let Some(target) = downshift {
             let consumed = consumed_variants(rig, capture_origin, pair[0]);
             if consumed.windows(3).any(|edges| {
                 edges[0].1 == pair[1]
@@ -701,6 +713,13 @@ async fn run_auto_scenario(
     if !proven {
         take.failures.push(format!(
             "Auto at {start}: no network-driven and consumed {pair:?} deck B promotion to FLAC and demotion; suspected owner=kithara-abr/kithara-hls"
+        ));
+        let consumed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            consumed_variants(rig, capture_origin, pair[0])
+        }))
+        .ok();
+        take.failures.push(format!(
+            "Auto diagnostic: threshold={threshold} capture_origin={capture_origin} history={history:?} consumed={consumed:?} trace={trace:?}"
         ));
     }
     let selected = handle
@@ -884,7 +903,9 @@ fn unordered_pairs(count: usize) -> Vec<[usize; 2]> {
     tokio,
     multi_thread,
     serial,
-    tracing("kithara_audio::pipeline::decode=debug"),
+    tracing(
+        "kithara_audio::pipeline::decode=debug,kithara_audio::pipeline::source::variant=trace,kithara_abr::controller::tick=debug"
+    ),
     timeout(Heavy),
     flash(false),
     ignore(
