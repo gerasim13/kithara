@@ -563,6 +563,7 @@ async fn deck_fx_chorus_open_change_retune_and_close_during_playback() {
 
     use kithara::{
         effects::chorus::{ChorusConfig, Depth, Rate},
+        render::bridge::SlotState,
         warp::WarpConfig,
     };
 
@@ -619,12 +620,28 @@ async fn deck_fx_chorus_open_change_retune_and_close_during_playback() {
         );
     }
 
+    let playback = || {
+        let deck = harness.deck_snapshot();
+        let slot = deck
+            .slots
+            .into_iter()
+            .find(|slot| slot.state != SlotState::Empty);
+        (
+            deck.at,
+            deck.sample_rate,
+            deck.metrics.underruns(),
+            deck.fx.first().and_then(|fx| fx.route.value()),
+            slot,
+        )
+    };
+    let before_rate = playback();
     harness
         .host()
         .set_sample_rate(NonZeroU32::new(48_000).expect("nonzero target rate"))
         .await
         .expect("Host accepts the new rate");
     let _ = render_effect_window(&harness, 64).await;
+    let first_block = playback();
     underruns.checkpoint(
         harness.metrics(),
         false,
@@ -632,7 +649,12 @@ async fn deck_fx_chorus_open_change_retune_and_close_during_playback() {
     );
     assert_eq!(harness.host().spec().await.sample_rate.get(), 48_000);
     let retuned = render_effect_window(&harness, 2048).await;
-    assert!(sounds(&retuned), "chorus continues cleanly at 48 kHz");
+    let before_close = playback();
+    assert!(
+        sounds(&retuned),
+        "chorus continues cleanly at 48 kHz. before_rate={before_rate:?} \
+         first_block={first_block:?} before_close={before_close:?}"
+    );
     underruns.checkpoint(harness.metrics(), true, "continued playback at 48 kHz");
 
     set_fx(&harness, route_to(0, RouteKnob::DEFAULT), "close the unit").await;
@@ -642,6 +664,7 @@ async fn deck_fx_chorus_open_change_retune_and_close_during_playback() {
     // decks, and keep the settle window under the finiteness check rather than
     // discarding it.
     let settle = render_effect_window(&harness, route_transition_frames(&harness).await).await;
+    let after_ramp = playback();
     assert!(
         settle.iter().all(|sample| sample.is_finite()),
         "the deck stays finite across the route transition"
@@ -651,13 +674,13 @@ async fn deck_fx_chorus_open_change_retune_and_close_during_playback() {
         dry_after.iter().all(|sample| sample.is_finite()),
         "the deck with its unit closed stays finite"
     );
-    // An all-zero window is the dry buffer after the ramp, which on this
-    // non-blocking deck means a short read. Report the underrun count here:
-    // the checkpoint below does not run once this assert panics.
     assert!(
         dry_after.iter().any(|sample| *sample != 0.0),
-        "the deck with its unit closed keeps sounding dry ({} underruns so far)",
-        harness.metrics().underruns()
+        "the deck with its unit closed keeps sounding dry ({} underruns so far). \
+         before_rate={before_rate:?} first_block={first_block:?} before_close={before_close:?} \
+         after_ramp={after_ramp:?} dry={:?}",
+        harness.metrics().underruns(),
+        playback()
     );
     underruns.checkpoint(harness.metrics(), true, "dry deck playback");
     harness.close().await;
