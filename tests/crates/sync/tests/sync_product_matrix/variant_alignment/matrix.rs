@@ -418,14 +418,21 @@ async fn seek_together(rig: &ProductHarness) {
         .await;
 }
 
-async fn assert_consumed(rig: &ProductHarness, a: usize, b: usize) {
+async fn assert_consumed(
+    rig: &ProductHarness,
+    a: usize,
+    b: usize,
+    diagnostic: impl Fn() -> String,
+) {
     for (deck, expected) in rig.decks.iter().zip([a, b]) {
         let snapshot = deck.read_snapshot().await;
         let source = snapshot[0].1.source.expect("consumed source");
         assert_eq!(
             source.variant_index,
             Some(expected),
-            "quality command reaches sounding PCM"
+            "quality command reaches sounding PCM; slot={:?}; {}",
+            snapshot[0].1,
+            diagnostic(),
         );
     }
 }
@@ -531,6 +538,7 @@ async fn run_switch_scenario(
     take: &mut Take,
     ladder_kind: AlignmentLadder,
     pair: [usize; 2],
+    capture_origin: i64,
 ) -> Vec<(RangeInclusive<usize>, usize)> {
     let mut requested = vec![(0..=0, pair[1])];
     let handle = rig.decks[1]
@@ -548,6 +556,7 @@ async fn run_switch_scenario(
             handle
                 .set_mode(AbrMode::manual(next))
                 .expect("manual variant exists");
+            let mut poll_slot = None;
             let mut switched = false;
             let mut applied = false;
             #[cfg(target_os = "android")]
@@ -563,6 +572,7 @@ async fn run_switch_scenario(
                 });
                 record_abr_lag(take, &label, lagged);
                 let snapshot = rig.decks[1].read_snapshot().await;
+                poll_slot = Some(snapshot[0].1);
                 if snapshot[0]
                     .1
                     .source
@@ -572,6 +582,10 @@ async fn run_switch_scenario(
                     break;
                 }
             }
+            let poll_end = take.pcm[0].len() / 2;
+            let poll_selected = handle.current_variant_index();
+            let poll_pending = handle.pending_claim();
+            let poll_applied = applied;
             requested.push((start..=take.pcm[0].len() / 2, next));
             if !switched {
                 take.failures.push(format!(
@@ -597,7 +611,25 @@ async fn run_switch_scenario(
                     "{label}: must apply an actual quality transition; suspected owner=kithara-decode"
                 ));
             }
-            assert_consumed(rig, pair[0], next).await;
+            assert_consumed(rig, pair[0], next, || {
+                let selected = handle.current_variant_index();
+                let pending = handle.pending_claim();
+                let end = take.pcm[0].len() / 2;
+                let consumed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    consumed_variants(rig, capture_origin, pair[0])
+                }))
+                .ok();
+                format!(
+                    "start={start} poll_end={poll_end} end={end} \
+                     switched={switched} poll_slot={poll_slot:?} \
+                     poll_selected={poll_selected:?} poll_pending={poll_pending:?} \
+                     poll_applied={poll_applied} selected={selected:?} \
+                     pending={pending:?} applied={applied} \
+                     consumed={consumed:?} failures={:?}",
+                    take.failures,
+                )
+            })
+            .await;
             take.measure(
                 &format!("before/across/after {label}"),
                 start.saturating_sub(RATE),
@@ -684,7 +716,7 @@ async fn run_auto_scenario(
         RATE * AUTO_FINAL_WINDOW_MULTIPLIER,
     )
     .await;
-    assert_consumed(rig, pair[0], selected).await;
+    assert_consumed(rig, pair[0], selected, String::new).await;
 }
 
 async fn run_tempo_scenario(
@@ -755,7 +787,7 @@ async fn execute_row(
     let onset = await_common_onset(rig, probes).await;
     let mut take = Take::default();
     take.window(rig, probes, "start together", RATE * 2).await;
-    assert_consumed(rig, pair[0], pair[1]).await;
+    assert_consumed(rig, pair[0], pair[1], String::new).await;
     if matches!(scenario, Scenario::Start) {
         let truth = ladder::truth_pcm();
         take.measure_against_truth(
@@ -773,7 +805,15 @@ async fn execute_row(
             run_seek_scenario(rig, probes, &mut take, onset.session_frame).await;
         }
         Scenario::Switch => {
-            requested = run_switch_scenario(rig, probes, &mut take, ladder_kind, pair).await;
+            requested = run_switch_scenario(
+                rig,
+                probes,
+                &mut take,
+                ladder_kind,
+                pair,
+                onset.session_frame,
+            )
+            .await;
         }
         Scenario::Auto => {
             run_auto_scenario(rig, probes, &mut take, pair, onset.session_frame).await;
